@@ -13,12 +13,22 @@ import {
   Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
-import MapView, { Circle, Marker, Polyline, Region } from "react-native-maps";
 import * as Location from "expo-location";
 import { Ionicons } from "@expo/vector-icons";
 import GlassSurface from "../components/GlassSurface";
+import MapCanvas from "../components/MapCanvas";
+import type {
+  MapBubbleOverlay,
+  MapCanvasHandle,
+  MapCircleOverlay,
+  MapLineOverlay,
+  MapMarkerOverlay,
+  MapPoint,
+  MapRegion,
+} from "../components/MapCanvas.types";
 import { fetchGeocode, fetchReverseGeocode, haversineKm } from "../api";
 import { AssessMode, AssessResponse, GeoResult, Place, RouteOption, SelectedPlace } from "../types";
 import { ThemePalette } from "../theme";
@@ -57,7 +67,7 @@ interface Props {
   onOpenSettings: () => void;
 }
 
-const BENGALURU_REGION: Region = {
+const BENGALURU_REGION: MapRegion = {
   latitude: 12.95,
   longitude: 77.62,
   latitudeDelta: 0.16,
@@ -112,8 +122,10 @@ function remainingRouteKm(
 
 export default function RouteScreen(props: Props) {
   const { theme, places, recentPlaces, assess, loading, error } = props;
-  const mapRef = useRef<MapView>(null);
-  const currentRegionRef = useRef<Region>(BENGALURU_REGION);
+  const mapRef = useRef<MapCanvasHandle>(null);
+  const currentRegionRef = useRef<MapRegion>(BENGALURU_REGION);
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+  const wideLayout = screenWidth >= 900;
 
   const [pickerFor, setPickerFor] = useState<"origin" | "dest" | null>(null);
   const [sheetCollapsed, setSheetCollapsed] = useState(false);
@@ -121,18 +133,53 @@ export default function RouteScreen(props: Props) {
   const [activeGo, setActiveGo] = useState(false);
   const [followUser, setFollowUser] = useState(true);
   const [livePos, setLivePos] = useState<{ latitude: number; longitude: number; heading: number } | null>(null);
-  const [reduceMotion, setReduceMotion] = useState(false);
-  const [reduceTransparency, setReduceTransparency] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(() => {
+    if (
+      Platform.OS !== "web" ||
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    )
+      return false;
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  });
+  const [reduceTransparency, setReduceTransparency] = useState(() => {
+    if (
+      Platform.OS !== "web" ||
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    )
+      return false;
+    return window.matchMedia("(prefers-reduced-transparency: reduce)").matches;
+  });
   const [layersOpen, setLayersOpen] = useState(false);
 
   useEffect(() => {
+    if (Platform.OS === "web") {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const transparencyQuery = window.matchMedia("(prefers-reduced-transparency: reduce)");
+      const onMotionChange = (event: MediaQueryListEvent) => setReduceMotion(event.matches);
+      const onTransparencyChange = (event: MediaQueryListEvent) =>
+        setReduceTransparency(event.matches);
+      motionQuery.addEventListener("change", onMotionChange);
+      transparencyQuery.addEventListener("change", onTransparencyChange);
+      return () => {
+        motionQuery.removeEventListener("change", onMotionChange);
+        transparencyQuery.removeEventListener("change", onTransparencyChange);
+      };
+    }
+
     let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((v) => mounted && setReduceMotion(v))
-      .catch(() => {});
-    AccessibilityInfo.isReduceTransparencyEnabled()
-      .then((v) => mounted && setReduceTransparency(v))
-      .catch(() => {});
+    if (typeof AccessibilityInfo.isReduceMotionEnabled === "function") {
+      AccessibilityInfo.isReduceMotionEnabled()
+        .then((v) => mounted && setReduceMotion(v))
+        .catch(() => {});
+    }
+    if (typeof AccessibilityInfo.isReduceTransparencyEnabled === "function") {
+      AccessibilityInfo.isReduceTransparencyEnabled()
+        .then((v) => mounted && setReduceTransparency(v))
+        .catch(() => {});
+    }
     const subMotion = AccessibilityInfo.addEventListener("reduceMotionChanged", setReduceMotion);
     const subTrans = AccessibilityInfo.addEventListener("reduceTransparencyChanged", setReduceTransparency);
     return () => {
@@ -232,6 +279,21 @@ export default function RouteScreen(props: Props) {
   const [pinSub, setPinSub] = useState("");
   const [reversingPin, setReversingPin] = useState(false);
 
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (!pickerFor && !pinTarget && !layersOpen) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (pinTarget) setPinTarget(null);
+      else if (pickerFor) setPickerFor(null);
+      else setLayersOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [layersOpen, pickerFor, pinTarget]);
+
   const usual = assess?.route?.usual ?? null;
   const safe = assess?.route?.safe ?? null;
   const options = assess?.route?.options ?? [];
@@ -281,7 +343,9 @@ export default function RouteScreen(props: Props) {
     mapRef.current.fitToCoordinates(
       coords.map(([lat, lon]) => ({ latitude: lat, longitude: lon })),
       {
-        edgePadding: { top: 96, right: 44, bottom: bottomPad, left: 44 },
+        edgePadding: wideLayout
+          ? { top: 96, right: 96, bottom: 80, left: 430 }
+          : { top: 96, right: 44, bottom: bottomPad, left: 44 },
         animated: true,
       }
     );
@@ -386,6 +450,7 @@ export default function RouteScreen(props: Props) {
     props.destPlace.name,
     props.destPlace.lat,
     activeGo,
+    wideLayout,
   ]);
 
   const reversePinAt = (lat: number, lon: number) => {
@@ -530,27 +595,234 @@ export default function RouteScreen(props: Props) {
 
   const activeCard = routeCards[selectedIdx] ?? routeCards[0] ?? null;
 
+  const mapCircles: MapCircleOverlay[] = [
+    ...(props.showZones
+      ? (assess?.hotspots ?? [])
+          .filter((hotspot) => hotspot.status === "red" || hotspot.status === "amber")
+          .map((hotspot) => ({
+            id: `zone-${hotspot.id}`,
+            center: { latitude: hotspot.lat, longitude: hotspot.lon },
+            radius: hotspot.status === "red" ? 180 : 140,
+            strokeColor: hotspot.status === "red" ? theme.red : theme.amber,
+            fillColor:
+              hotspot.status === "red"
+                ? "rgba(255,59,48,0.14)"
+                : "rgba(255,149,0,0.14)",
+            strokeWidth: 1.2,
+          }))
+      : []),
+    ...(props.showStreetSpots
+      ? (assess?.street_spots ?? []).slice(0, 100).map((spot, index) => ({
+          id: `street-spot-${index}`,
+          center: { latitude: spot.lat, longitude: spot.lon },
+          radius: 55,
+          strokeColor: spot.status === "red" ? theme.red : theme.amber,
+          fillColor:
+            spot.status === "red"
+              ? "rgba(255,59,48,0.26)"
+              : "rgba(255,149,0,0.20)",
+          strokeWidth: 1,
+        }))
+      : []),
+  ];
+
+  const toMapPoint = ([latitude, longitude]: [number, number]): MapPoint => ({
+    latitude,
+    longitude,
+  });
+  const mapLines: MapLineOverlay[] = [];
+  if (!activeGo && usual && hasDetour) {
+    mapLines.push({
+      id: "usual-route",
+      coordinates: usual.latlon.map(toMapPoint),
+      color: theme.routeUsual,
+      width: 3,
+      opacity: 0.9,
+      dashPattern: [6, 6],
+    });
+  }
+  if (!activeGo) {
+    routeCards.forEach((route) => {
+      if (route.idx === selectedIdx) return;
+      mapLines.push({
+        id: `alternative-${route.key}`,
+        coordinates: route.latlon.map(toMapPoint),
+        color: theme.routeAlt,
+        width: 4.5,
+        onPress: () => setSelectedIdx(route.idx),
+      });
+    });
+  }
+  if (
+    activeCard &&
+    props.originPlace.lat !== undefined &&
+    props.originPlace.lon !== undefined &&
+    activeCard.latlon.length > 0 &&
+    haversineKm(
+      props.originPlace.lat,
+      props.originPlace.lon,
+      activeCard.latlon[0][0],
+      activeCard.latlon[0][1],
+    ) > 0.03
+  ) {
+    mapLines.push({
+      id: "origin-access",
+      coordinates: [
+        { latitude: props.originPlace.lat, longitude: props.originPlace.lon },
+        toMapPoint(activeCard.latlon[0]),
+      ],
+      color: theme.routeSelected,
+      width: 4,
+      dashPattern: [4, 6],
+    });
+  }
+  if (activeCard) {
+    mapLines.push({
+      id: `selected-${activeCard.key}`,
+      coordinates: activeCard.latlon.map(toMapPoint),
+      color: theme.routeSelected,
+      width: activeGo ? 7 : 6,
+    });
+  }
+  if (
+    activeCard &&
+    props.destPlace.lat !== undefined &&
+    props.destPlace.lon !== undefined &&
+    activeCard.latlon.length > 0 &&
+    haversineKm(
+      props.destPlace.lat,
+      props.destPlace.lon,
+      activeCard.latlon[activeCard.latlon.length - 1][0],
+      activeCard.latlon[activeCard.latlon.length - 1][1],
+    ) > 0.03
+  ) {
+    mapLines.push({
+      id: "destination-access",
+      coordinates: [
+        toMapPoint(activeCard.latlon[activeCard.latlon.length - 1]),
+        { latitude: props.destPlace.lat, longitude: props.destPlace.lon },
+      ],
+      color: theme.routeSelected,
+      width: 4,
+      dashPattern: [4, 6],
+    });
+  }
+
+  const mapBubbles: MapBubbleOverlay[] =
+    !pinTarget && !activeGo
+      ? routeCards.flatMap((route) => {
+          const point = midpoint(route.latlon);
+          if (!point) return [];
+          const selected = route.idx === selectedIdx;
+          return [
+            {
+              id: `route-bubble-${route.key}`,
+              coordinate: point,
+              minutes: route.min,
+              label: hasDetour ? `Route ${route.key}` : "Your route",
+              selected,
+              color: selected ? theme.routeSelected : theme.surface,
+              textColor: selected ? "#fff" : theme.text,
+              borderColor: theme.border,
+              onPress: () => setSelectedIdx(route.idx),
+            },
+          ];
+        })
+      : [];
+
+  const startPoint =
+    props.originPlace.lat !== undefined && props.originPlace.lon !== undefined
+      ? { latitude: props.originPlace.lat, longitude: props.originPlace.lon }
+      : usual && usual.latlon.length > 0
+      ? toMapPoint(usual.latlon[0])
+      : null;
+  const endPoint =
+    props.destPlace.lat !== undefined && props.destPlace.lon !== undefined
+      ? { latitude: props.destPlace.lat, longitude: props.destPlace.lon }
+      : usual && usual.latlon.length > 0
+      ? toMapPoint(usual.latlon[usual.latlon.length - 1])
+      : null;
+  const mapMarkers: MapMarkerOverlay[] = [
+    ...(assess?.hotspots ?? []).map((hotspot) => ({
+      id: `hotspot-${hotspot.id}-${hotspot.status}`,
+      coordinate: { latitude: hotspot.lat, longitude: hotspot.lon },
+      kind: "hotspot" as const,
+      color:
+        hotspot.status === "red"
+          ? theme.red
+          : hotspot.status === "amber"
+          ? theme.amber
+          : theme.green,
+      label: hotspot.status === "red" ? "!" : hotspot.status === "amber" ? "▲" : "•",
+      title: hotspot.name,
+      description: hotspot.ml
+        ? `Ward: ${hotspot.ml.ward} (${hotspot.ml.level}, ${hotspot.ml.times_usual}× usual)`
+        : `Rain ${hotspot.rain} / ${hotspot.threshold} mm/h · ${hotspot.status.toUpperCase()}`,
+    })),
+    ...(startPoint
+      ? [
+          {
+            id: `start-${startPoint.latitude.toFixed(4)}-${startPoint.longitude.toFixed(4)}`,
+            coordinate: startPoint,
+            kind: "endpoint" as const,
+            color: theme.accent,
+            label: "A",
+            title: `Start: ${props.originPlace.name}`,
+          },
+        ]
+      : []),
+    ...(endPoint
+      ? [
+          {
+            id: `end-${endPoint.latitude.toFixed(4)}-${endPoint.longitude.toFixed(4)}`,
+            coordinate: endPoint,
+            kind: "endpoint" as const,
+            color: "#1c1c1e",
+            label: "B",
+            title: `Destination: ${props.destPlace.name}`,
+          },
+        ]
+      : []),
+    ...(activeGo && livePos
+      ? [
+          {
+            id: "live-position",
+            coordinate: { latitude: livePos.latitude, longitude: livePos.longitude },
+            kind: "live" as const,
+            color: theme.accent,
+            label: "",
+            title: "Your live position",
+          },
+        ]
+      : []),
+  ];
+
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      <MapView
+      <MapCanvas
         ref={mapRef}
         style={StyleSheet.absoluteFill}
         initialRegion={BENGALURU_REGION}
-        userInterfaceStyle={theme.isDark ? "dark" : "light"}
+        isDark={theme.isDark}
+        circles={mapCircles}
+        lines={mapLines}
+        markers={mapMarkers}
+        bubbles={mapBubbles}
         onPanDrag={() => {
           if (activeGo && followUser) setFollowUser(false);
         }}
-        onRegionChangeComplete={(reg) => {
+        onRegionChangeComplete={(region) => {
+          const reg = region;
           currentRegionRef.current = reg;
           if (pinTarget) {
             setPinCoords({ latitude: reg.latitude, longitude: reg.longitude });
             reversePinAt(reg.latitude, reg.longitude);
           }
         }}
-        onPress={(e) => {
+        onPress={(coordinate) => {
           if (layersOpen) setLayersOpen(false);
-          if (pinTarget && e.nativeEvent?.coordinate) {
-            const c = e.nativeEvent.coordinate;
+          if (pinTarget) {
+            const c = coordinate;
             setPinCoords(c);
             mapRef.current?.animateToRegion(
               {
@@ -564,261 +836,10 @@ export default function RouteScreen(props: Props) {
             reversePinAt(c.latitude, c.longitude);
           }
         }}
-        onLongPress={(e) => {
-          if (e.nativeEvent?.coordinate) {
-            enterPinMode(pinTarget ?? "dest", e.nativeEvent.coordinate);
-          }
+        onLongPress={(coordinate) => {
+          enterPinMode(pinTarget ?? "dest", coordinate);
         }}
-      >
-        {/* Hotspot flood zones */}
-        {props.showZones &&
-          assess?.hotspots
-            .filter((h) => h.status === "red" || h.status === "amber")
-            .map((h) => (
-              <Circle
-                key={`z-${h.id}`}
-                center={{ latitude: h.lat, longitude: h.lon }}
-                radius={h.status === "red" ? 180 : 140}
-                strokeColor={h.status === "red" ? theme.red : theme.amber}
-                fillColor={h.status === "red" ? "rgba(255,59,48,0.14)" : "rgba(255,149,0,0.14)"}
-                strokeWidth={1.2}
-              />
-            ))}
-
-        {/* Stage 1 flood-prone street spots */}
-        {props.showStreetSpots &&
-          assess?.street_spots.slice(0, 100).map((sp, i) => (
-            <Circle
-              key={`sp-${i}`}
-              center={{ latitude: sp.lat, longitude: sp.lon }}
-              radius={55}
-              strokeColor={sp.status === "red" ? theme.red : theme.amber}
-              fillColor={sp.status === "red" ? "rgba(255,59,48,0.26)" : "rgba(255,149,0,0.20)"}
-              strokeWidth={1}
-            />
-          ))}
-
-        {/* Usual flooded route (hidden once GO trip starts to reduce clutter) */}
-        {!activeGo && usual && hasDetour && (
-          <Polyline
-            coordinates={usual.latlon.map(([lat, lon]) => ({ latitude: lat, longitude: lon }))}
-            strokeColor={theme.routeUsual}
-            strokeWidth={3}
-            lineDashPattern={[6, 6]}
-          />
-        )}
-
-        {/* Non-selected alternative routes (removed once GO trip starts) */}
-        {!activeGo &&
-          routeCards.map((rc) => {
-            if (rc.idx === selectedIdx) return null;
-            return (
-              <Polyline
-                key={`alt-${rc.key}`}
-                coordinates={rc.latlon.map(([lat, lon]) => ({ latitude: lat, longitude: lon }))}
-                strokeColor={theme.routeAlt}
-                strokeWidth={4.5}
-                tappable
-                onPress={() => setSelectedIdx(rc.idx)}
-              />
-            );
-          })}
-
-        {/* Selected primary route on top (+ dotted access connector from exact origin/GPS if snapped) */}
-        {activeCard && (
-          <>
-            {props.originPlace.lat !== undefined &&
-              props.originPlace.lon !== undefined &&
-              activeCard.latlon.length > 0 &&
-              haversineKm(
-                props.originPlace.lat,
-                props.originPlace.lon,
-                activeCard.latlon[0][0],
-                activeCard.latlon[0][1]
-              ) > 0.03 && (
-                <Polyline
-                  coordinates={[
-                    { latitude: props.originPlace.lat, longitude: props.originPlace.lon },
-                    { latitude: activeCard.latlon[0][0], longitude: activeCard.latlon[0][1] },
-                  ]}
-                  strokeColor={theme.routeSelected}
-                  strokeWidth={4}
-                  lineDashPattern={[4, 6]}
-                />
-              )}
-            <Polyline
-              key={`sel-${activeCard.key}`}
-              coordinates={activeCard.latlon.map(([lat, lon]) => ({ latitude: lat, longitude: lon }))}
-              strokeColor={theme.routeSelected}
-              strokeWidth={activeGo ? 7 : 6}
-            />
-            {props.destPlace.lat !== undefined &&
-              props.destPlace.lon !== undefined &&
-              activeCard.latlon.length > 0 &&
-              haversineKm(
-                props.destPlace.lat,
-                props.destPlace.lon,
-                activeCard.latlon[activeCard.latlon.length - 1][0],
-                activeCard.latlon[activeCard.latlon.length - 1][1]
-              ) > 0.03 && (
-                <Polyline
-                  coordinates={[
-                    {
-                      latitude: activeCard.latlon[activeCard.latlon.length - 1][0],
-                      longitude: activeCard.latlon[activeCard.latlon.length - 1][1],
-                    },
-                    { latitude: props.destPlace.lat, longitude: props.destPlace.lon },
-                  ]}
-                  strokeColor={theme.routeSelected}
-                  strokeWidth={4}
-                  lineDashPattern={[4, 6]}
-                />
-              )}
-          </>
-        )}
-
-        {/* Inline route time callouts (hidden during active GO navigation) */}
-        {!pinTarget &&
-          !activeGo &&
-          routeCards.map((rc) => {
-            const pt = midpoint(rc.latlon);
-            if (!pt) return null;
-            const isSel = rc.idx === selectedIdx;
-            return (
-              <Marker
-                key={`lbl-${rc.key}-${isSel}`}
-                coordinate={pt}
-                anchor={{ x: 0.5, y: 0.5 }}
-                tracksViewChanges={false}
-                onPress={() => setSelectedIdx(rc.idx)}
-              >
-                <View
-                  style={[
-                    styles.routeBubble,
-                    isSel
-                      ? { backgroundColor: theme.routeSelected }
-                      : { backgroundColor: theme.surface, borderColor: theme.border, borderWidth: 1 },
-                  ]}
-                >
-                  <Text style={[styles.routeBubbleMin, { color: isSel ? "#fff" : theme.text }]}>
-                    {rc.min} min
-                  </Text>
-                  {isSel && (
-                    <Text style={styles.routeBubbleSub}>
-                      {hasDetour ? `Route ${rc.key}` : "Your route"}
-                    </Text>
-                  )}
-                </View>
-              </Marker>
-            );
-          })}
-
-        {/* Hotspot Floating Pins (Red = alert !, Amber = warning ▲, Green = dot — colorblind-safe) */}
-        {assess?.hotspots.map((h) => {
-          const pinCol =
-            h.status === "red" ? theme.red : h.status === "amber" ? theme.amber : theme.green;
-          return (
-            <Marker
-              key={`hs-${h.id}-${h.status}`}
-              coordinate={{ latitude: h.lat, longitude: h.lon }}
-              anchor={{ x: 0.5, y: 1 }}
-              tracksViewChanges={false}
-              title={h.name}
-              description={
-                h.ml
-                  ? `Ward: ${h.ml.ward} (${h.ml.level}, ${h.ml.times_usual}× usual)`
-                  : `Rain ${h.rain} / ${h.threshold} mm/h · ${h.status.toUpperCase()}`
-              }
-            >
-              <View style={styles.floatPinWrap}>
-                <View style={[styles.hsPinHead, { backgroundColor: pinCol }]}>
-                  {h.status === "red" ? (
-                    <Ionicons name="alert" size={12} color="#fff" />
-                  ) : h.status === "amber" ? (
-                    <Ionicons name="warning" size={11} color="#fff" />
-                  ) : (
-                    <View style={styles.hsPinInnerDot} />
-                  )}
-                </View>
-                <View style={styles.floatPinShadow} />
-              </View>
-            </Marker>
-          );
-        })}
-
-        {/* Start (A) & Destination (B) Floating Pins (prefer exact origin/dest coords so GPS aligns 1:1) */}
-        {(() => {
-          const startPt =
-            props.originPlace.lat !== undefined && props.originPlace.lon !== undefined
-              ? { latitude: props.originPlace.lat, longitude: props.originPlace.lon }
-              : usual && usual.latlon.length > 0
-              ? { latitude: usual.latlon[0][0], longitude: usual.latlon[0][1] }
-              : null;
-          const endPt =
-            props.destPlace.lat !== undefined && props.destPlace.lon !== undefined
-              ? { latitude: props.destPlace.lat, longitude: props.destPlace.lon }
-              : usual && usual.latlon.length > 0
-              ? {
-                  latitude: usual.latlon[usual.latlon.length - 1][0],
-                  longitude: usual.latlon[usual.latlon.length - 1][1],
-                }
-              : null;
-          return (
-            <>
-              {startPt && (
-                <Marker
-                  key={`start-${startPt.latitude.toFixed(4)}-${startPt.longitude.toFixed(4)}`}
-                  coordinate={startPt}
-                  anchor={{ x: 0.5, y: 1 }}
-                  tracksViewChanges={false}
-                  title={`Start: ${props.originPlace.name}`}
-                  zIndex={10}
-                >
-                  <View style={styles.floatPinWrap}>
-                    <View style={[styles.endPinHead, { backgroundColor: theme.accent }]}>
-                      <Text style={styles.endPinTxt}>A</Text>
-                    </View>
-                    <View style={[styles.endPinTip, { borderTopColor: theme.accent }]} />
-                    <View style={styles.floatPinShadowLg} />
-                  </View>
-                </Marker>
-              )}
-              {endPt && (
-                <Marker
-                  key={`end-${endPt.latitude.toFixed(4)}-${endPt.longitude.toFixed(4)}`}
-                  coordinate={endPt}
-                  anchor={{ x: 0.5, y: 1 }}
-                  tracksViewChanges={false}
-                  title={`Destination: ${props.destPlace.name}`}
-                  zIndex={10}
-                >
-                  <View style={styles.floatPinWrap}>
-                    <View style={[styles.endPinHead, { backgroundColor: "#1c1c1e" }]}>
-                      <Text style={styles.endPinTxt}>B</Text>
-                    </View>
-                    <View style={[styles.endPinTip, { borderTopColor: "#1c1c1e" }]} />
-                    <View style={styles.floatPinShadowLg} />
-                  </View>
-                </Marker>
-              )}
-              {/* Live Moving Navigation Puck during active GO mode */}
-              {activeGo && livePos && (
-                <Marker
-                  coordinate={{ latitude: livePos.latitude, longitude: livePos.longitude }}
-                  anchor={{ x: 0.5, y: 0.5 }}
-                  tracksViewChanges={false}
-                  zIndex={20}
-                  title="Your live position"
-                >
-                  <View style={styles.livePuckHalo}>
-                    <View style={[styles.livePuckCore, { backgroundColor: theme.accent }]} />
-                  </View>
-                </Marker>
-              )}
-            </>
-          );
-        })()}
-      </MapView>
+      />
 
       {/* Top-Left Floating Weather & Risk Pill (Apple Maps style) */}
       {!pinTarget && (
@@ -918,6 +939,23 @@ export default function RouteScreen(props: Props) {
                 <Text style={[styles.layerTxt, { color: theme.text }]}>Dark map</Text>
                 <Switch value={props.darkMode} onValueChange={props.onToggleDarkMode} />
               </View>
+              {Platform.OS === "web" && wideLayout && (
+                <>
+                  <View style={[styles.hairline, { backgroundColor: theme.border }]} />
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Open desktop engineering tools"
+                    onPress={() => {
+                      if (typeof window !== "undefined") window.location.assign("/legacy/");
+                    }}
+                    style={styles.legacyToolsLink}
+                  >
+                    <Ionicons name="construct-outline" size={16} color={theme.accent} />
+                    <Text style={[styles.layerTxt, { color: theme.text }]}>Engineering tools</Text>
+                    <Ionicons name="chevron-forward" size={14} color={theme.muted} />
+                  </Pressable>
+                </>
+              )}
             </GlassSurface>
           )}
         </View>
@@ -1061,8 +1099,20 @@ export default function RouteScreen(props: Props) {
 
       {/* Main Unified Frosted-Glass Directions Sheet (Apple Maps style, 1:1 swipeable) */}
       {!pinTarget && !activeGo && (
-        <View style={styles.sheetAnchor}>
-          <GlassSurface theme={theme} intensity={90} style={styles.sheet}>
+        <View
+          style={[
+            styles.sheetAnchor,
+            wideLayout && styles.wideDirectionsAnchor,
+          ]}
+        >
+          <GlassSurface
+            theme={theme}
+            intensity={90}
+            style={[
+              styles.sheet,
+              wideLayout && { maxHeight: Math.max(300, screenHeight - 100) },
+            ]}
+          >
             {/* Drag Handle + Header Row respond to vertical swipe down/up */}
             <View {...sheetPan.panHandlers}>
               <Pressable
@@ -1320,7 +1370,7 @@ export default function RouteScreen(props: Props) {
         visible={pickerFor !== null}
         animationType="slide"
         presentationStyle="pageSheet"
-        onRequestClose={() => setPickerFor(null)}
+        onRequestClose={Platform.OS === "web" ? undefined : () => setPickerFor(null)}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -1517,76 +1567,22 @@ const styles = StyleSheet.create({
   },
   layerTxt: { fontSize: 13, fontWeight: "500" },
   hairline: { height: StyleSheet.hairlineWidth },
-
-  routeBubble: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 10,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.18,
-    shadowRadius: 4,
-    elevation: 3,
-  },
-  routeBubbleMin: { fontSize: 13, fontWeight: "700" },
-  routeBubbleSub: { fontSize: 11, color: "rgba(255,255,255,0.92)", fontWeight: "500" },
-  floatPinWrap: { alignItems: "center", paddingBottom: 2 },
-  hsPinHead: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 2,
-    borderColor: "#fff",
+  legacyToolsLink: {
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4,
-    elevation: 5,
-  },
-  hsPinInnerDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: "#fff" },
-  floatPinShadow: {
-    width: 10,
-    height: 4,
-    borderRadius: 5,
-    backgroundColor: "rgba(0,0,0,0.28)",
-    marginTop: 3,
-  },
-  endPinHead: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    borderWidth: 2.5,
-    borderColor: "#fff",
-    alignItems: "center",
-    justifyContent: "center",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.32,
-    shadowRadius: 5,
-    elevation: 6,
-  },
-  endPinTxt: { color: "#fff", fontSize: 13, fontWeight: "800" },
-  endPinTip: {
-    width: 0,
-    height: 0,
-    borderLeftWidth: 5,
-    borderRightWidth: 5,
-    borderTopWidth: 6,
-    borderLeftColor: "transparent",
-    borderRightColor: "transparent",
-    marginTop: -2,
-  },
-  floatPinShadowLg: {
-    width: 14,
-    height: 5,
-    borderRadius: 7,
-    backgroundColor: "rgba(0,0,0,0.3)",
-    marginTop: 2,
+    justifyContent: "space-between",
+    gap: 8,
+    minHeight: 40,
   },
 
   sheetAnchor: { position: "absolute", left: 10, right: 10, bottom: 10 },
+  wideDirectionsAnchor: {
+    top: 72,
+    left: 16,
+    right: undefined,
+    bottom: 16,
+    width: 390,
+  },
   sheet: { borderRadius: 26, paddingHorizontal: 16, paddingBottom: 14, paddingTop: 6, gap: 10 },
   sheetBody: { gap: 10 },
   grabArea: { alignItems: "center", paddingTop: 6, paddingBottom: 10 },
@@ -1701,26 +1697,6 @@ const styles = StyleSheet.create({
     borderRadius: 22,
   },
   recenterTxt: { fontSize: 14, fontWeight: "700" },
-  livePuckHalo: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: "rgba(0, 122, 255, 0.22)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  livePuckCore: {
-    width: 16,
-    height: 16,
-    borderRadius: 8,
-    borderWidth: 3,
-    borderColor: "#fff",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
-    shadowRadius: 3,
-    elevation: 4,
-  },
 
   centerPinWrap: {
     position: "absolute",

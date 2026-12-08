@@ -70,6 +70,19 @@ function MainApp() {
   const theme = darkMode ? DARK_THEME : LIGHT_THEME;
 
   useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || (!settingsOpen && !alertsOpen)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (settingsOpen) setSettingsOpen(false);
+      else setAlertsOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [alertsOpen, settingsOpen]);
+
+  useEffect(() => {
     (async () => {
       try {
         const savedUrl = await AsyncStorage.getItem(STORAGE_URL);

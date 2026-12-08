@@ -1,4 +1,4 @@
-import { NativeModules } from "react-native";
+import { NativeModules, Platform } from "react-native";
 import {
   AssessQuery,
   AssessResponse,
@@ -12,6 +12,10 @@ import {
 export const FALLBACK_BASE_URL = "http://192.168.1.10:8000";
 
 function detectExpoHostUrl(): string {
+  if (Platform.OS === "web" && typeof window !== "undefined") {
+    return window.location.origin;
+  }
+
   try {
     const scriptUrl: string | undefined = NativeModules?.SourceCode?.scriptURL;
     if (scriptUrl) {
