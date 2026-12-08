@@ -24,7 +24,7 @@ from sklearn.metrics import roc_auc_score
 
 import config
 from pipeline import rain as rainfeed
-from pipeline import traffic
+from pipeline import traffic, travel_time
 from pipeline.risk import DrainModel, rule_baseline
 from pipeline.routing import PLACES, Router
 
@@ -416,7 +416,14 @@ def assess(q: Query):
                     "street_spots_red": sum(p["status"] == "red" for p in spots),
                     "street_spots_amber": sum(p["status"] == "amber" for p in spots)}
 
-    res = router.route(origin_pt, dest_pt, a, street)
+    # For replay / future forecast days, evaluate at representative evening commute hour (18:00)
+    # rather than whatever late-night clock the server happens to be running at.
+    eta_hour = 18 if (q.mode == "replay" or (q.mode == "live" and q.ml_day > 0)) else travel_time.now_hour()
+    rain_avg = (
+        float(np.mean(list(rain.values()))) if isinstance(rain, dict) and rain
+        else (25.0 if q.mode == "replay" else float(rain or 0.0))
+    )
+    res = router.route(origin_pt, dest_pt, a, street, hour=eta_hour, rain_mm_h=rain_avg)
     cf = model.clear_first(blockage, top=6)
 
     def finite(x, cap=999.0):  # JSON has no inf/NaN; a threshold of ~0 must not break the response
@@ -435,20 +442,41 @@ def assess(q: Query):
         return None if r is None else {
             "latlon": r["latlon"],
             "km": round(r["km"], 1),
-            "min": round(r["min"]),
+            "min": round(r["min"]),  # typical traffic for this hour (pipeline/travel_time.py)
+            "min_free": round(r["min_free"], 1),
+            "min_low": round(r["min_low"]),
+            "min_high": max(round(r["min_high"]), round(r["min_low"]) + 1),
             "fuel_l": r.get("fuel_l"),
             "fuel_inr": r.get("fuel_inr"),
             "crosses": r["crosses"],
             "fallback": r.get("fallback", False),
         }
 
-    # Spread the drivers over the safe options (Wardrop equilibrium with BPR congestion, pipeline/traffic.py)
+    # Spread drivers over safe options using realistic per-edge baseline times (Wardrop equilibrium, no double-counting)
     options, split = [], None
     if res["options"]:
         demand = q.demand
-        shares, minutes, all_first = traffic.split(router.g, [o["edges"] for o in res["options"]], demand)
-        options = [route_json(o) | {"label": "ABC"[i], "share": round(float(sh), 3), "min_split": round(float(m), 1)}
-                   for i, (o, sh, m) in enumerate(zip(res["options"], shares, minutes))]
+        slow_e = res.get("slow_edges", frozenset())
+        blocked_e = res.get("blocked_edges", frozenset())
+        all_edges = {e for o in res["options"] for e in o["edges"]}
+        edge_t0 = {
+            e: travel_time.edge_seconds(
+                router.g.edges[e],
+                res["eta_hour"],
+                rain_mm_h=res["rain_mm_h"],
+                is_slow=(e in slow_e),
+                is_heavy=(e in blocked_e),
+            )
+            for e in all_edges
+        }
+        shares, minutes, all_first = traffic.split(router.g, [o["edges"] for o in res["options"]], demand, edge_t0=edge_t0)
+        options = []
+        for i, (o, sh, m) in enumerate(zip(res["options"], shares, minutes)):
+            rj = route_json(o)
+            m_val = round(float(m), 1)
+            rj["min_low"] = round(m_val * travel_time.RANGE_LOW)
+            rj["min_high"] = max(round(m_val * travel_time.RANGE_HIGH), rj["min_low"] + 1)
+            options.append(rj | {"label": "ABC"[i], "share": round(float(sh), 3), "min_split": m_val})
         used = [o for o in options if o["share"] >= 0.03]
         split = {"demand": demand, "min_all_first": round(float(all_first), 1),
                  "min_split": round(max(o["min_split"] for o in used), 1), "routes_used": len(used)}

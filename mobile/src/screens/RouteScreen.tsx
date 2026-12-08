@@ -4,7 +4,6 @@ import {
   ActivityIndicator,
   Animated,
   KeyboardAvoidingView,
-  LayoutAnimation,
   Modal,
   PanResponder,
   Platform,
@@ -14,13 +13,8 @@ import {
   Switch,
   Text,
   TextInput,
-  UIManager,
   View,
 } from "react-native";
-
-if (Platform.OS === "android" && UIManager.setLayoutAnimationEnabledExperimental) {
-  UIManager.setLayoutAnimationEnabledExperimental(true);
-}
 import MapView, { Circle, Marker, Polyline, Region } from "react-native-maps";
 import * as Location from "expo-location";
 import { Ionicons } from "@expo/vector-icons";
@@ -85,6 +79,37 @@ function midpoint(latlon: [number, number][]): { latitude: number; longitude: nu
   return { latitude: pt[0], longitude: pt[1] };
 }
 
+/**
+ * Remaining distance (km) along the route polyline from the user's live GPS
+ * position to the destination. Returns null if the user is > 0.5 km away from
+ * the route (e.g. previewing a remote route) so the UI keeps the full route ETA.
+ */
+function remainingRouteKm(
+  latlon: [number, number][],
+  pos: { latitude: number; longitude: number },
+): number | null {
+  if (!latlon || latlon.length < 2) return null;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < latlon.length; i++) {
+    const d = haversineKm(pos.latitude, pos.longitude, latlon[i][0], latlon[i][1]);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  if (bestDist > 0.5) return null;
+  const lastIdx = latlon.length - 1;
+  if (bestIdx >= lastIdx) {
+    return haversineKm(pos.latitude, pos.longitude, latlon[lastIdx][0], latlon[lastIdx][1]);
+  }
+  let rem = haversineKm(pos.latitude, pos.longitude, latlon[bestIdx + 1][0], latlon[bestIdx + 1][1]);
+  for (let i = bestIdx + 1; i < lastIdx; i++) {
+    rem += haversineKm(latlon[i][0], latlon[i][1], latlon[i + 1][0], latlon[i + 1][1]);
+  }
+  return rem;
+}
+
 export default function RouteScreen(props: Props) {
   const { theme, places, recentPlaces, assess, loading, error } = props;
   const mapRef = useRef<MapView>(null);
@@ -97,6 +122,7 @@ export default function RouteScreen(props: Props) {
   const [followUser, setFollowUser] = useState(true);
   const [livePos, setLivePos] = useState<{ latitude: number; longitude: number; heading: number } | null>(null);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [reduceTransparency, setReduceTransparency] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
 
   useEffect(() => {
@@ -104,40 +130,88 @@ export default function RouteScreen(props: Props) {
     AccessibilityInfo.isReduceMotionEnabled()
       .then((v) => mounted && setReduceMotion(v))
       .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", setReduceMotion);
+    AccessibilityInfo.isReduceTransparencyEnabled()
+      .then((v) => mounted && setReduceTransparency(v))
+      .catch(() => {});
+    const subMotion = AccessibilityInfo.addEventListener("reduceMotionChanged", setReduceMotion);
+    const subTrans = AccessibilityInfo.addEventListener("reduceTransparencyChanged", setReduceTransparency);
     return () => {
       mounted = false;
-      sub?.remove?.();
+      subMotion?.remove?.();
+      subTrans?.remove?.();
     };
   }, []);
 
-  const toggleCollapsed = (next?: boolean) => {
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    setSheetCollapsed((prev) => (typeof next === "boolean" ? next : !prev));
+  // Single 0..1 spring-driven animation for the directions sheet (1 = expanded, 0 = collapsed).
+  const sheetAnim = useRef(new Animated.Value(1)).current;
+  const [bodyHeight, setBodyHeight] = useState(360);
+  const bodyHeightRef = useRef(360);
+  const [isSheetAnimating, setIsSheetAnimating] = useState(false);
+  const isDraggingRef = useRef(false);
+  const dragStartValRef = useRef(1);
+  const sheetCollapsedRef = useRef(false);
+  const reduceMotionRef = useRef(false);
+  reduceMotionRef.current = reduceMotion;
+
+  const animateSheetTo = (collapse: boolean, velocity = 0) => {
+    sheetCollapsedRef.current = collapse;
+    setSheetCollapsed(collapse);
+    const target = collapse ? 0 : 1;
+    if (reduceMotionRef.current) {
+      sheetAnim.setValue(target);
+      setIsSheetAnimating(false);
+      return;
+    }
+    setIsSheetAnimating(true);
+    Animated.spring(sheetAnim, {
+      toValue: target,
+      tension: 68,
+      friction: 12,
+      velocity,
+      useNativeDriver: false,
+    }).start(({ finished }) => {
+      if (finished) setIsSheetAnimating(false);
+    });
   };
 
-  const dragY = useRef(new Animated.Value(0)).current;
+  const toggleCollapsed = (next?: boolean) => {
+    const targetCollapse = typeof next === "boolean" ? next : !sheetCollapsedRef.current;
+    animateSheetTo(targetCollapse);
+  };
+
   const sheetPan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => false,
       onMoveShouldSetPanResponder: (_, g) =>
-        Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+        Math.abs(g.dy) > 5 && Math.abs(g.dy) > Math.abs(g.dx) * 1.25,
       onMoveShouldSetPanResponderCapture: (_, g) =>
-        Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+        Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx) * 1.25,
       onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        isDraggingRef.current = true;
+        setIsSheetAnimating(true);
+        sheetAnim.stopAnimation((val) => {
+          dragStartValRef.current = typeof val === "number" ? val : sheetCollapsedRef.current ? 0 : 1;
+        });
+      },
       onPanResponderMove: (_, g) => {
-        dragY.setValue(Math.max(-60, Math.min(160, g.dy * 0.75)));
+        const span = Math.max(180, bodyHeightRef.current);
+        const next = Math.max(0, Math.min(1, dragStartValRef.current - g.dy / span));
+        sheetAnim.setValue(next);
       },
       onPanResponderRelease: (_, g) => {
-        Animated.spring(dragY, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
-        if (g.dy > 24 || g.vy > 0.3) {
-          toggleCollapsed(true);
-        } else if (g.dy < -24 || g.vy < -0.3) {
-          toggleCollapsed(false);
-        }
+        isDraggingRef.current = false;
+        const span = Math.max(180, bodyHeightRef.current);
+        const currentVal = Math.max(0, Math.min(1, dragStartValRef.current - g.dy / span));
+        let collapse: boolean;
+        if (g.vy > 0.35) collapse = true;
+        else if (g.vy < -0.35) collapse = false;
+        else collapse = currentVal < 0.5;
+        animateSheetTo(collapse, -g.vy / 120);
       },
       onPanResponderTerminate: () => {
-        Animated.spring(dragY, { toValue: 0, useNativeDriver: true }).start();
+        isDraggingRef.current = false;
+        animateSheetTo(sheetCollapsedRef.current);
       },
     })
   ).current;
@@ -415,9 +489,10 @@ export default function RouteScreen(props: Props) {
             split && split.min_all_first - opt.min_split >= 2
               ? ` · saves ${Math.round(split.min_all_first - opt.min_split)}m vs jam`
               : "";
+          const range = opt.min_low && opt.min_high ? ` · usually ${opt.min_low}-${opt.min_high} min` : "";
           const floodNote = opt.fallback
-            ? `Low-risk practical route${timeSaved}`
-            : `Avoids ${usual?.crosses.length ?? 0} flood spot${(usual?.crosses.length ?? 0) > 1 ? "s" : ""}${timeSaved}`;
+            ? `Low-risk practical route${timeSaved}${range}`
+            : `Avoids ${usual?.crosses.length ?? 0} flood spot${(usual?.crosses.length ?? 0) > 1 ? "s" : ""}${timeSaved}${range}`;
           return {
             key: opt.label,
             idx,
@@ -431,18 +506,26 @@ export default function RouteScreen(props: Props) {
           };
         })
       : usual
-      ? [
-          {
-            key: "usual",
-            idx: 0,
-            min: usual.min,
-            km: usual.km,
-            fuelInr: usual.fuel_inr,
-            subtitle: "Clear of flagged flood hotspots",
-            badge: "Your preferred route",
-            latlon: usual.latlon,
-          },
-        ]
+      ? (() => {
+          const clearOpt = options[0];
+          const clearMin = Math.round(clearOpt?.min_split || usual.min);
+          const minLow = clearOpt?.min_low ?? usual.min_low;
+          const minHigh = clearOpt?.min_high ?? usual.min_high;
+          return [
+            {
+              key: "usual",
+              idx: 0,
+              min: clearMin,
+              km: usual.km,
+              fuelInr: usual.fuel_inr,
+              subtitle: `Clear of flagged flood hotspots${
+                minLow && minHigh ? ` · usually ${minLow}-${minHigh} min` : ""
+              }`,
+              badge: "Your preferred route",
+              latlon: usual.latlon,
+            },
+          ];
+        })()
       : [];
 
   const activeCard = routeCards[selectedIdx] ?? routeCards[0] ?? null;
@@ -938,18 +1021,29 @@ export default function RouteScreen(props: Props) {
             </Pressable>
           )}
           <GlassSurface theme={theme} style={styles.goBar}>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.goMin, { color: theme.text }]}>{activeCard.min} min</Text>
-              <Text numberOfLines={1} style={[styles.goMeta, { color: theme.muted }]}>
-                {livePos && props.destPlace.lat !== undefined && props.destPlace.lon !== undefined
-                  ? `${haversineKm(livePos.latitude, livePos.longitude, props.destPlace.lat, props.destPlace.lon).toFixed(1)} km left`
-                  : `${activeCard.km} km`}
-                {activeCard.fuelInr ? ` · ~₹${activeCard.fuelInr} fuel` : ""}
-              </Text>
-              <Text numberOfLines={1} style={[styles.goSub, { color: theme.muted }]}>
-                {activeCard.subtitle}
-              </Text>
-            </View>
+            {(() => {
+              const remKm = livePos ? remainingRouteKm(activeCard.latlon, livePos) : null;
+              const hasLiveProgress = remKm !== null && activeCard.km > 0;
+              const liveMin = hasLiveProgress
+                ? remKm < 0.08
+                  ? 0
+                  : Math.max(1, Math.round(activeCard.min * Math.min(1, remKm / activeCard.km)))
+                : activeCard.min;
+              return (
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.goMin, { color: theme.text }]}>
+                    {hasLiveProgress && liveMin === 0 ? "Arrived" : `${liveMin} min`}
+                  </Text>
+                  <Text numberOfLines={1} style={[styles.goMeta, { color: theme.muted }]}>
+                    {hasLiveProgress ? `${remKm.toFixed(1)} km left` : `${activeCard.km} km`}
+                    {activeCard.fuelInr ? ` · ~₹${activeCard.fuelInr} fuel` : ""}
+                  </Text>
+                  <Text numberOfLines={1} style={[styles.goSub, { color: theme.muted }]}>
+                    {activeCard.subtitle}
+                  </Text>
+                </View>
+              );
+            })()}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="End trip navigation"
@@ -965,14 +1059,20 @@ export default function RouteScreen(props: Props) {
         </View>
       )}
 
-      {/* Main Unified Frosted-Glass Directions Sheet (Apple Maps style, swipeable) */}
+      {/* Main Unified Frosted-Glass Directions Sheet (Apple Maps style, 1:1 swipeable) */}
       {!pinTarget && !activeGo && (
-        <Animated.View style={[styles.sheetAnchor, { transform: [{ translateY: dragY }] }]}>
-          <GlassSurface theme={theme} style={styles.sheet}>
+        <View style={styles.sheetAnchor}>
+          <GlassSurface theme={theme} intensity={90} style={styles.sheet}>
             {/* Drag Handle + Header Row respond to vertical swipe down/up */}
             <View {...sheetPan.panHandlers}>
-              <Pressable onPress={() => toggleCollapsed()} style={styles.grabArea}>
-                <View style={[styles.grabHandle, { backgroundColor: theme.muted, opacity: 0.4 }]} />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={sheetCollapsed ? "Expand directions sheet" : "Collapse directions sheet"}
+                accessibilityHint="Double tap or swipe vertically to resize"
+                onPress={() => toggleCollapsed()}
+                style={styles.grabArea}
+              >
+                <View style={[styles.grabHandle, { backgroundColor: theme.muted, opacity: 0.42 }]} />
               </Pressable>
 
               <View style={styles.sheetHeaderRow}>
@@ -1005,69 +1105,102 @@ export default function RouteScreen(props: Props) {
               </View>
             </View>
 
-            {!sheetCollapsed && (
-              <>
-                {/* Mode Segmented Pill Bar */}
-                <View style={[styles.modeTrack, { backgroundColor: theme.insetBg }]}>
-                  {(
-                    [
-                      ["live", "Live ML", "cloud-outline"],
-                      ["replay", "19 May", "rainy-outline"],
-                      ["scenario", "Scenario", "options-outline"],
-                    ] as [AssessMode, string, keyof typeof Ionicons.glyphMap][]
-                  ).map(([m, label, icon]) => {
-                    const active = props.mode === m;
-                    return (
-                      <Pressable
-                        key={m}
-                        onPress={() => props.onChangeMode(m)}
-                        style={[
-                          styles.modeBtn,
-                          active && [styles.modeBtnActive, { backgroundColor: theme.surface }],
-                        ]}
-                      >
-                        <Ionicons
-                          name={icon}
-                          size={15}
-                          color={active ? theme.text : theme.muted}
-                        />
-                        <Text style={[styles.modeTxt, { color: active ? theme.text : theme.muted }]}>
-                          {label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+            <Animated.View
+              pointerEvents={sheetCollapsed ? "none" : "auto"}
+              style={[
+                {
+                  overflow: "hidden",
+                  opacity: sheetAnim.interpolate({
+                    inputRange: [0, 0.25, 1],
+                    outputRange: [0, 0.15, 1],
+                  }),
+                },
+                (isSheetAnimating || sheetCollapsed) && {
+                  maxHeight: sheetAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0, bodyHeight],
+                  }),
+                },
+              ]}
+            >
+              <View
+                style={styles.sheetBody}
+                onLayout={(e) => {
+                  const h = Math.ceil(e.nativeEvent.layout.height);
+                  if (!isDraggingRef.current && !sheetCollapsedRef.current && h > 40 && Math.abs(h - bodyHeightRef.current) > 2) {
+                    bodyHeightRef.current = h;
+                    setBodyHeight(h);
+                  }
+                }}
+              >
+                {/* Mode Segmented Pill Bar + From/To Card (swipeable) */}
+                <View {...sheetPan.panHandlers} style={{ gap: 10 }}>
+                  <View style={[styles.modeTrack, { backgroundColor: theme.insetBg }]}>
+                    {(
+                      [
+                        ["live", "Live ML", "cloud-outline"],
+                        ["replay", "19 May", "rainy-outline"],
+                        ["scenario", "Scenario", "options-outline"],
+                      ] as [AssessMode, string, keyof typeof Ionicons.glyphMap][]
+                    ).map(([m, label, icon]) => {
+                      const active = props.mode === m;
+                      const activePillBg = reduceTransparency
+                        ? theme.surface
+                        : theme.isDark
+                        ? "rgba(58,58,60,0.82)"
+                        : "rgba(255,255,255,0.84)";
+                      return (
+                        <Pressable
+                          key={m}
+                          onPress={() => props.onChangeMode(m)}
+                          style={[
+                            styles.modeBtn,
+                            active && [styles.modeBtnActive, { backgroundColor: activePillBg }],
+                          ]}
+                        >
+                          <Ionicons
+                            name={icon}
+                            size={15}
+                            color={active ? theme.text : theme.muted}
+                          />
+                          <Text style={[styles.modeTxt, { color: active ? theme.text : theme.muted }]}>
+                            {label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
 
-                {/* Grouped Inset From / To Card */}
-                <View style={[styles.insetCard, { backgroundColor: theme.insetBg }]}>
-                  <View style={styles.fromToWrap}>
-                    <View style={{ flex: 1 }}>
-                      <Pressable onPress={() => setPickerFor("origin")} style={styles.fromToRow}>
-                        <View style={[styles.fromDot, { backgroundColor: theme.accent }]} />
-                        <Text numberOfLines={1} style={[styles.fromToTxt, { color: theme.text }]}>
-                          {props.originPlace.isGps
-                            ? `Your Location (${props.originPlace.name})`
-                            : props.originPlace.name}
-                        </Text>
-                      </Pressable>
-                      <View style={[styles.fromToDivider, { backgroundColor: theme.border }]} />
-                      <Pressable onPress={() => setPickerFor("dest")} style={styles.fromToRow}>
-                        <View style={[styles.toSquare, { backgroundColor: theme.red }]} />
-                        <Text numberOfLines={1} style={[styles.fromToTxt, { color: theme.text }]}>
-                          {props.destPlace.name}
-                        </Text>
+                  {/* Grouped Inset From / To Card */}
+                  <View style={[styles.insetCard, { backgroundColor: theme.insetBg }]}>
+                    <View style={styles.fromToWrap}>
+                      <View style={{ flex: 1 }}>
+                        <Pressable onPress={() => setPickerFor("origin")} style={styles.fromToRow}>
+                          <View style={[styles.fromDot, { backgroundColor: theme.accent }]} />
+                          <Text numberOfLines={1} style={[styles.fromToTxt, { color: theme.text }]}>
+                            {props.originPlace.isGps
+                              ? `Your Location (${props.originPlace.name})`
+                              : props.originPlace.name}
+                          </Text>
+                        </Pressable>
+                        <View style={[styles.fromToDivider, { backgroundColor: theme.border }]} />
+                        <Pressable onPress={() => setPickerFor("dest")} style={styles.fromToRow}>
+                          <View style={[styles.toSquare, { backgroundColor: theme.red }]} />
+                          <Text numberOfLines={1} style={[styles.fromToTxt, { color: theme.text }]}>
+                            {props.destPlace.name}
+                          </Text>
+                        </Pressable>
+                      </View>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Swap start and destination"
+                        hitSlop={8}
+                        onPress={props.onSwap}
+                        style={styles.inlineSwap}
+                      >
+                        <Ionicons name="swap-vertical" size={18} color={theme.muted} />
                       </Pressable>
                     </View>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Swap start and destination"
-                      hitSlop={8}
-                      onPress={props.onSwap}
-                      style={styles.inlineSwap}
-                    >
-                      <Ionicons name="swap-vertical" size={18} color={theme.muted} />
-                    </Pressable>
                   </View>
                 </View>
 
@@ -1131,6 +1264,11 @@ export default function RouteScreen(props: Props) {
                 >
                   {routeCards.map((rc) => {
                     const isSel = rc.idx === selectedIdx;
+                    const cardBg = reduceTransparency
+                      ? theme.surface
+                      : theme.isDark
+                      ? "rgba(44,44,46,0.62)"
+                      : "rgba(255,255,255,0.62)";
                     return (
                       <Pressable
                         key={rc.key}
@@ -1138,7 +1276,7 @@ export default function RouteScreen(props: Props) {
                         style={[
                           styles.routeCard,
                           {
-                            backgroundColor: theme.surface,
+                            backgroundColor: cardBg,
                             borderColor: isSel ? theme.accent : theme.border,
                             borderWidth: isSel ? 1.5 : StyleSheet.hairlineWidth,
                           },
@@ -1171,10 +1309,10 @@ export default function RouteScreen(props: Props) {
                     );
                   })}
                 </ScrollView>
-              </>
-            )}
+              </View>
+            </Animated.View>
           </GlassSurface>
-        </Animated.View>
+        </View>
       )}
 
       {/* Address Search Modal (Clean Light/Dark Glass Style) */}
@@ -1450,6 +1588,7 @@ const styles = StyleSheet.create({
 
   sheetAnchor: { position: "absolute", left: 10, right: 10, bottom: 10 },
   sheet: { borderRadius: 26, paddingHorizontal: 16, paddingBottom: 14, paddingTop: 6, gap: 10 },
+  sheetBody: { gap: 10 },
   grabArea: { alignItems: "center", paddingTop: 6, paddingBottom: 10 },
   grabHandle: { width: 42, height: 5, borderRadius: 3, alignSelf: "center" },
   sheetHeaderRow: {

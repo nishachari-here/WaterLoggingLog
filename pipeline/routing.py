@@ -20,6 +20,7 @@ from shapely.ops import transform as shp_transform
 
 import config
 from pipeline import osm
+from pipeline import travel_time
 
 RED_RADIUS_M = 180
 AMBER_RADIUS_M = 140
@@ -120,7 +121,7 @@ class Router:
         except nx.NetworkXNoPath:
             return None
 
-    def _describe(self, path, zones, street=None):
+    def _describe(self, path, zones, street=None, hour=None, rain_mm_h=0.0, slow=frozenset(), blocked=frozenset()):
         coords, length, time = [], 0.0, 0.0
         street_hits = {}
         for u, v in zip(path[:-1], path[1:]):
@@ -142,16 +143,23 @@ class Router:
             crosses = [f"{z.name} ({z.status})" for z in zones.itertuples() if line.intersects(z.geometry)]
         crosses += [f"Flood-prone streets, {w} ({s})" for w, s in street_hits.items()]
         km = length / 1000
-        minutes = time / 60
+        edges = self._edges(path)
+        h = travel_time.now_hour() if hour is None else hour
+        free, minutes, low, high = travel_time.typical_minutes(
+            self.g, edges, h, rain_mm_h=rain_mm_h, slow=slow, heavy=blocked
+        )
         fuel_l = km * FUEL_L_PER_KM
         return {
             "latlon": [(lat, lon) for lon, lat in coords],
             "km": km,
             "min": minutes,
+            "min_free": free,
+            "min_low": low,
+            "min_high": high,
             "fuel_l": round(fuel_l, 2),
             "fuel_inr": round(fuel_l * FUEL_INR_PER_L),
             "crosses": crosses,
-            "edges": self._edges(path),
+            "edges": edges,
         }
 
     def _edges(self, path):
@@ -207,17 +215,12 @@ class Router:
                 extra[e] = extra.get(e, 1.0) * ALT_PENALTY
         return [p for p, _, _, _ in kept]
 
-    def route(self, origin, dest, assessed, street=None):
+    def route(self, origin, dest, assessed, street=None, hour=None, rain_mm_h=0.0):
         """origin/dest: (lat, lon). Returns the usual route and practical flood-aware alternatives.
         street: optional {"blocked", "slow", "edge_ward"} from pipeline.street_risk, added to the
         hotspot zones (ML mode: flood-prone streets in High wards blocked, in Medium wards slowed)."""
         s, t = self.nearest_node(*origin), self.nearest_node(*dest)
         zones = self.zones(assessed)
-        usual = self._path(s, t)
-        usual_desc = self._describe(usual, zones, street) if usual else None
-        u_km = usual_desc["km"] if usual_desc else None
-        u_min = usual_desc["min"] if usual_desc else None
-
         blocked, slow = self._affected(zones)
         if street:
             blocked = blocked | street["blocked"]
@@ -227,6 +230,15 @@ class Router:
         ends = set(self.g.out_edges(s, keys=True)) | set(self.g.in_edges(t, keys=True))
         slow = slow | (blocked & ends)
         blocked = blocked - ends
+
+        h = travel_time.now_hour() if hour is None else hour
+        usual = self._path(s, t)
+        usual_desc = (
+            self._describe(usual, zones, street, hour=h, rain_mm_h=rain_mm_h, slow=slow, blocked=blocked)
+            if usual else None
+        )
+        u_km = usual_desc["km"] if usual_desc else None
+        u_min = usual_desc["min_free"] if usual_desc else None  # caps compare free-flow with free-flow
 
         # Several practical safe routes within the distance/time detour cap (pipeline/traffic.py).
         paths, fallback = self.alternatives(s, t, blocked, slow, usual_km=u_km, usual_min=u_min), False
@@ -239,13 +251,21 @@ class Router:
                 p0 = self._path(s, t, frozenset(), slow, heavy=blocked)
                 paths = [p0] if p0 else [usual]
             fallback = True
-        options = [self._describe(p, zones, street) | {"fallback": fallback} for p in paths]
+        options = [
+            self._describe(p, zones, street, hour=h, rain_mm_h=rain_mm_h, slow=slow, blocked=blocked)
+            | {"fallback": fallback}
+            for p in paths
+        ]
         return {
             "zones": zones,
             "usual": usual_desc,
             "safe": options[0] if options else None,
             "options": options,
             "blocked_segments": len(blocked),
+            "slow_edges": slow,
+            "blocked_edges": blocked,
+            "eta_hour": h,
+            "rain_mm_h": rain_mm_h,
             "inside_red_zone": {"start": self._red_zone_at(origin, zones), "end": self._red_zone_at(dest, zones)},
         }
 
