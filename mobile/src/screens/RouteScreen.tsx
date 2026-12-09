@@ -1110,6 +1110,7 @@ export default function RouteScreen(props: Props) {
             intensity={90}
             style={[
               styles.sheet,
+              { maxHeight: Math.max(220, screenHeight - 100) },
               wideLayout && { maxHeight: Math.max(300, screenHeight - 100) },
             ]}
           >
@@ -1308,7 +1309,7 @@ export default function RouteScreen(props: Props) {
 
                 {/* Route Option Cards with Apple-green GO button */}
                 <ScrollView
-                  style={{ maxHeight: 220 }}
+                  style={{ maxHeight: 220, flexShrink: 1 }}
                   showsVerticalScrollIndicator={false}
                   contentContainerStyle={{ gap: 8 }}
                 >
@@ -1584,7 +1585,7 @@ const styles = StyleSheet.create({
     width: 390,
   },
   sheet: { borderRadius: 26, paddingHorizontal: 16, paddingBottom: 14, paddingTop: 6, gap: 10 },
-  sheetBody: { gap: 10 },
+  sheetBody: { gap: 10, flexShrink: 1 },
   grabArea: { alignItems: "center", paddingTop: 6, paddingBottom: 10 },
   grabHandle: { width: 42, height: 5, borderRadius: 3, alignSelf: "center" },
   sheetHeaderRow: {
