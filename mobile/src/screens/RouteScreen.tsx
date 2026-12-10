@@ -847,6 +847,7 @@ export default function RouteScreen(props: Props) {
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
       <MapCanvas
         ref={mapRef}
+        style={StyleSheet.absoluteFill}
         initialRegion={BENGALURU_REGION}
         isDark={theme.isDark}
         circles={mapCircles}
