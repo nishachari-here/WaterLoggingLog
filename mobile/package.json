@@ -32,8 +32,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "export:web": "expo export --platform web --output-dir dist",
-    "lint": "expo lint",
-    "build:web": "expo export -p web"
+    "lint": "expo lint"
   },
   "private": true
 }

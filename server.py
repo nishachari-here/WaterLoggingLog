@@ -661,6 +661,9 @@ def index():
     return FileResponse(WEB / "index.html")
 
 
+if LEGACY_WEB.exists():
+    app.mount("/legacy", StaticFiles(directory=LEGACY_WEB, html=True), name="legacy")
+
 app.mount("/", StaticFiles(directory=WEB), name="web")
 
 def _lan_ip() -> str:

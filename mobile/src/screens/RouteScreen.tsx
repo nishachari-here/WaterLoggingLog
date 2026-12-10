@@ -198,10 +198,7 @@ export default function RouteScreen(props: Props) {
     return window.matchMedia("(prefers-reduced-transparency: reduce)").matches;
   });
   const [layersOpen, setLayersOpen] = useState(false);
-  // Desktop-only engineering layers (browser build)
   const [drainsOpen, setDrainsOpen] = useState(false);
-  const [showDrains, setShowDrains] = useState(false);
-  const [showWards, setShowWards] = useState(false);
 
   useEffect(() => {
     if (Platform.OS === "web") {
@@ -981,20 +978,6 @@ export default function RouteScreen(props: Props) {
                 <Switch value={props.showStreetSpots} onValueChange={props.onToggleStreetSpots} />
               </View>
               <View style={[styles.hairline, { backgroundColor: theme.border }]} />
-              {Platform.OS === "web" && (
-                <>
-                  <View style={styles.layerRow}>
-                    <Text style={[styles.layerTxt, { color: theme.text }]}>Drain network</Text>
-                    <Switch value={showDrains} onValueChange={setShowDrains} />
-                  </View>
-                  <View style={[styles.hairline, { backgroundColor: theme.border }]} />
-                  <View style={styles.layerRow}>
-                    <Text style={[styles.layerTxt, { color: theme.text }]}>Ward risk</Text>
-                    <Switch value={showWards} onValueChange={setShowWards} />
-                  </View>
-                  <View style={[styles.hairline, { backgroundColor: theme.border }]} />
-                </>
-              )}
               <View style={styles.layerRow}>
                 <Text style={[styles.layerTxt, { color: theme.text }]}>Dark map</Text>
                 <Switch value={props.darkMode} onValueChange={props.onToggleDarkMode} />

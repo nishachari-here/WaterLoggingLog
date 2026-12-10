@@ -9,7 +9,10 @@ import {
   MlReplayResponse,
 } from "./types";
 
-export const FALLBACK_BASE_URL = "http://192.168.1.10:8000";
+const ENV_API_URL =
+  typeof process !== "undefined" ? process.env?.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, "") : "";
+
+export const FALLBACK_BASE_URL = ENV_API_URL || "http://192.168.1.10:8000";
 
 // Ports the Expo dev server uses for the web build. There the API is on port 8000 of the same host.
 const EXPO_DEV_PORTS = new Set(["8081", "8082", "19006"]);
