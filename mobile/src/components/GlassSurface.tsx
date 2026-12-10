@@ -18,9 +18,26 @@ export default function GlassSurface({
   variant = "regular",
   children,
 }: Props) {
-  const [reduceTransparency, setReduceTransparency] = useState(false);
+  const [reduceTransparency, setReduceTransparency] = useState(() => {
+    if (
+      Platform.OS !== "web" ||
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    )
+      return false;
+    return window.matchMedia("(prefers-reduced-transparency: reduce)").matches;
+  });
 
   useEffect(() => {
+    if (Platform.OS === "web") {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      const query = window.matchMedia("(prefers-reduced-transparency: reduce)");
+      const onChange = (event: MediaQueryListEvent) => setReduceTransparency(event.matches);
+      query.addEventListener("change", onChange);
+      return () => query.removeEventListener("change", onChange);
+    }
+
+    if (typeof AccessibilityInfo.isReduceTransparencyEnabled !== "function") return;
     let mounted = true;
     AccessibilityInfo.isReduceTransparencyEnabled()
       .then((v) => mounted && setReduceTransparency(v))
@@ -52,6 +69,34 @@ export default function GlassSurface({
   const isClear = variant === "clear";
   const specularTop = theme.isDark ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.85)";
   const edgeBorder = theme.isDark ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.55)";
+
+  if (Platform.OS === "web") {
+    return (
+      <BlurView
+        testID={theme.isDark ? "glass-surface-dark" : "glass-surface-light"}
+        intensity={intensity}
+        tint={theme.isDark ? "dark" : "light"}
+        style={[
+          styles.base,
+          {
+            borderColor: edgeBorder,
+            borderTopColor: specularTop,
+            backgroundColor: theme.isDark
+              ? isClear
+                ? "rgba(28,28,30,0.30)"
+                : "rgba(28,28,30,0.52)"
+              : isClear
+              ? "rgba(255,255,255,0.32)"
+              : "rgba(255,255,255,0.56)",
+          },
+          style,
+        ]}
+      >
+        <View pointerEvents="none" style={[styles.topSheen, { backgroundColor: specularTop }]} />
+        {children}
+      </BlurView>
+    );
+  }
 
   if (Platform.OS === "ios") {
     const iosTint = theme.isDark
