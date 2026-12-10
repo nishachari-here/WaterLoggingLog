@@ -2,6 +2,7 @@
 
     .venv\\Scripts\\python server.py      -> http://localhost:8000
 """
+from collections import defaultdict, deque
 import json
 import os
 import socket
@@ -15,9 +16,10 @@ import lightgbm as lgb
 import pandas as pd
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from sklearn.metrics import roc_auc_score
@@ -47,6 +49,8 @@ _forecast = {"at": 0.0, "data": None}
 _wards_geojson = None
 
 app = FastAPI(title="Bengaluru Waterlogging Early-Warning")
+# Compress JSON/GeoJSON responses (/api/assess, /api/drains, /api/wards) by ~70-85% for mobile networks.
+app.add_middleware(GZipMiddleware, minimum_size=500)
 # Permissive by default, so the Expo web build, a localtunnel URL and a phone on the same Wi-Fi all
 # work out of the box. A deployment narrows it with e.g. WL_CORS_ORIGINS="https://app.example.com".
 CORS_ORIGINS = [o.strip() for o in os.environ.get("WL_CORS_ORIGINS", "*").split(",") if o.strip()]
@@ -56,6 +60,47 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Sliding-window per-IP rate limit on compute/proxy endpoints + security & cache headers.
+RATE_LIMIT_RPM = int(os.environ.get("WL_RATE_LIMIT_RPM", "60"))
+RATE_LIMIT_PATHS = ("/api/assess", "/api/geocode", "/api/reverse")
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.middleware("http")
+async def production_middleware(request: Request, call_next):
+    path = request.url.path
+    if RATE_LIMIT_RPM > 0 and path in RATE_LIMIT_PATHS:
+        ip = _client_ip(request)
+        if ip not in ("127.0.0.1", "::1", "localhost") or os.environ.get("WL_RATE_LIMIT_LOCAL") == "1":
+            now = time.monotonic()
+            q = _rate_buckets[ip]
+            while q and now - q[0] > 60.0:
+                q.popleft()
+            if len(q) >= RATE_LIMIT_RPM:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded. Please wait a moment and try again."},
+                    headers={"Retry-After": "15"},
+                )
+            q.append(now)
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(self)")
+    if path.startswith("/_expo/static/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+    elif path in ("/api/meta", "/api/drains", "/api/wards"):
+        response.headers.setdefault("Cache-Control", "public, max-age=300")
+    return response
 
 
 @app.get("/api/health")
@@ -192,8 +237,13 @@ def bias_factor():
 
 def live_forecast():
     if _forecast["data"] is None or time.time() - _forecast["at"] > FORECAST_TTL_S:
-        _forecast["data"] = rainfeed.forecast_outlook(pd.read_csv(config.HOTSPOTS_CSV), days=1 + len(OUTLOOK_DAYS))
-        _forecast["at"] = time.time()
+        try:
+            _forecast["data"] = rainfeed.forecast_outlook(pd.read_csv(config.HOTSPOTS_CSV), days=1 + len(OUTLOOK_DAYS))
+            _forecast["at"] = time.time()
+        except Exception:
+            if _forecast["data"] is not None:
+                return _forecast["data"], _forecast["at"]
+            raise
     return _forecast["data"], _forecast["at"]
 
 
@@ -235,20 +285,25 @@ def live_hourly(cells):
 def ml_live_rows():
     """Every ward scored for today and the next 3 days. Refreshed with the forecast every 30 minutes."""
     if _live["rows"] is None or time.time() - _live["at"] > FORECAST_TTL_S:
-        bst, meta, static = live_model()
-        today = pd.Timestamp.now(tz="Asia/Kolkata").normalize().tz_localize(None)
-        dates = [today + pd.Timedelta(days=k) for k in range(LIVE_DAYS)]
-        hourly = live_hourly(sorted(static.cell.unique()))
-        _, filled = live_features.fill_gaps(hourly)  # live_rows fills them; count them for the dashboard
-        rows = live_features.live_rows(hourly, static, dates)
-        if rows.empty:
-            raise HTTPException(503, "ML forecast unavailable: the forecast came back incomplete")
-        rows["prob"] = bst.predict(rows[live_features.FEATURES])
-        _live["gaps_filled"] = filled
-        lv = meta["risk_levels"]
-        rows["level"] = live_features.risk_level(rows.prob.to_numpy(), lv["high"], lv["medium"], rows.rain_3d.to_numpy())
-        rows["day"] = (rows.date - today).dt.days
-        _live.update(rows=rows, at=time.time())
+        try:
+            bst, meta, static = live_model()
+            today = pd.Timestamp.now(tz="Asia/Kolkata").normalize().tz_localize(None)
+            dates = [today + pd.Timedelta(days=k) for k in range(LIVE_DAYS)]
+            hourly = live_hourly(sorted(static.cell.unique()))
+            _, filled = live_features.fill_gaps(hourly)  # live_rows fills them; count them for the dashboard
+            rows = live_features.live_rows(hourly, static, dates)
+            if rows.empty:
+                raise HTTPException(503, "ML forecast unavailable: the forecast came back incomplete")
+            rows["prob"] = bst.predict(rows[live_features.FEATURES])
+            _live["gaps_filled"] = filled
+            lv = meta["risk_levels"]
+            rows["level"] = live_features.risk_level(rows.prob.to_numpy(), lv["high"], lv["medium"], rows.rain_3d.to_numpy())
+            rows["day"] = (rows.date - today).dt.days
+            _live.update(rows=rows, at=time.time())
+        except Exception:
+            if _live["rows"] is not None:
+                return _live["rows"], _live["at"]
+            raise
     return _live["rows"], _live["at"]
 
 
