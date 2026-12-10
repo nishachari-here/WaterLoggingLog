@@ -894,7 +894,7 @@ export default function RouteScreen(props: Props) {
           accessibilityLabel="Flood weather summary and alerts"
           hitSlop={6}
           onPress={props.onOpenAlerts}
-          style={[styles.topLeftAnchor, wideLayout && { left: 422 }]}
+          style={[styles.topLeftAnchor, wideLayout && { left: 56 }]}
         >
           <GlassSurface theme={theme} style={styles.weatherPill}>
             <View style={styles.weatherTop}>
@@ -1186,7 +1186,14 @@ export default function RouteScreen(props: Props) {
               </Pressable>
 
               <View style={styles.sheetHeaderRow}>
-                <Text style={[styles.directionsTitle, { color: theme.text }]}>Directions</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={sheetCollapsed ? "Expand directions" : "Collapse directions"}
+                  onPress={() => toggleCollapsed()}
+                  style={{ flex: 1, paddingVertical: 2 }}
+                >
+                  <Text style={[styles.directionsTitle, { color: theme.text }]}>Directions</Text>
+                </Pressable>
                 <View style={styles.headerActions}>
                   {loading && <ActivityIndicator size="small" color={theme.accent} />}
                   <Pressable
@@ -1701,7 +1708,7 @@ const styles = StyleSheet.create({
 
   sheetAnchor: { position: "absolute", left: 10, right: 10, bottom: 10 },
   wideDirectionsAnchor: {
-    top: 72,
+    top: undefined,
     left: 16,
     right: undefined,
     bottom: 16,
