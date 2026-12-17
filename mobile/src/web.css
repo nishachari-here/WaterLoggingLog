@@ -121,6 +121,15 @@ body {
   will-change: transform;
 }
 
+.live-map-car {
+  position: relative;
+  font-size: 30px;
+  line-height: 1;
+  filter: drop-shadow(0 2px 3px rgb(0 0 0 / 45%));
+  transition: transform 0.25s ease;
+  will-change: transform;
+}
+
 .live-map-core {
   position: relative;
   width: 20px;

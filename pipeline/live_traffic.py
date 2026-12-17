@@ -7,7 +7,8 @@ Ingests anonymous GPS probes from active navigators (real phones or optional dem
      a rolling 10-minute window (so 1 parked car never counts as 40 vehicles).
   3. Blends observed speed with our calibrated time-of-day prior (`pipeline.travel_time`) via
      confidence weight w = min(1.0, unique_vehicles / N_FULL_CONFIDENCE).
-  4. Propagates a decaying 1-hop upstream queue spillover behind severe jams (ratio > 2.0).
+  4. Propagates a decaying 1-hop upstream queue spillover behind severe jams (2x the usual time).
+Map colours compare the live time with the usual time for the hour (congestion_band), not an empty road.
 """
 from collections import defaultdict, deque
 import math
@@ -32,11 +33,22 @@ MATCH_RADIUS_M = 48.0       # primary snap radius in UTM meters
 FALLBACK_RADIUS_M = 80.0
 HEADING_MIN_SPEED_MPS = 1.8 # only enforce heading filter when moving (> 6.5 km/h)
 HEADING_COS_MIN = 0.45      # ~63 deg max deviation from road direction
-SPILLOVER_RATIO = 2.0       # upstream propagation threshold
-SPILLOVER_DECAY = 0.45      # fraction of excess delay propagated 1 hop upstream
+SPILLOVER_RATIO = 2.0       # upstream propagation threshold (live time vs the usual time for the hour)
+STATIONARY_M = 3.0          # a position that moved less than this, with no device speed, is not a probe
+SPILLOVER_DECAY = 0.45     # fraction of excess delay propagated 1 hop upstream
 SNAPSHOT_CACHE_S = 2.0      # cache computed edge_times snapshot for 2 seconds
 MAX_SESSIONS = 10_000       # hard cap on tracked sessions to bound memory in long-running prod
 MAX_PROBES_PER_EDGE = 200   # hard cap on probes retained per edge
+
+
+def congestion_band(t_live: float, t_usual: float) -> str:
+    """Colour for the map, from the live time against the usual time for this hour and weather.
+
+    Comparing with an empty road (free-flow) marked almost every probed road red at peak hours:
+    the usual 6 pm traffic alone is 1.8x slower than free-flow on about 90% of roads, so any road a
+    single car had driven on turned red. Against the usual time, red means slower than a normal day."""
+    r = t_live / max(t_usual, 1e-6)
+    return "standstill" if r >= 2.5 else "red" if r >= 1.8 else "amber" if r >= 1.3 else "green"
 
 _to_utm = Transformer.from_crs("EPSG:4326", config.CRS_METRIC, always_xy=True).transform
 
@@ -201,7 +213,12 @@ class LiveTrafficEngine:
                 dt = now - prev["ts"]
                 dist_m = _haversine_m(prev["lat"], prev["lon"], lat, lon)
                 if est_speed is None:
-                    est_speed = dist_m / dt
+                    # No speed from the device and no movement since the last ping: the app is
+                    # re-sending one position (a trip that has not started, or no GPS fix yet). That
+                    # is no evidence of traffic; counting it as a 0 km/h car marked the trip's first
+                    # road a standstill jam and triggered a reroute as soon as GO was pressed.
+                    # A phone stuck in a real jam still counts: it reports its own speed.
+                    est_speed = dist_m / dt if dist_m >= STATIONARY_M else None
                 if est_heading is None and dist_m >= 5.0:
                     x1, y1 = _to_utm(prev["lon"], prev["lat"])
                     x2, y2 = _to_utm(lon, lat)
@@ -268,6 +285,22 @@ class LiveTrafficEngine:
                 count += 1
             self._cache_at = 0.0
         return count
+
+    def clear_tag(self, tag: str) -> int:
+        """Remove the probes of one injected jam (inject_jam(..., tag=tag)); everything else stays."""
+        prefix = f"sim-{tag}-"
+        removed = 0
+        with self._lock:
+            for e in list(self._edge_probes.keys()):
+                q = self._edge_probes[e]
+                kept = deque(p for p in q if not str(p[1]).startswith(prefix))
+                removed += len(q) - len(kept)
+                if kept:
+                    self._edge_probes[e] = kept
+                else:
+                    del self._edge_probes[e]
+            self._cache_at = 0.0
+        return removed
 
     def clear_simulated(self) -> int:
         """Remove all simulated ('sim') probes while preserving real GPS telemetry."""
@@ -344,23 +377,20 @@ class LiveTrafficEngine:
 
             conf = min(1.0, n_veh / N_FULL_CONFIDENCE)
             t_live = (1.0 - conf) * t_prior + conf * t_obs
-            ratio = t_live / max(t_free, 1.0)
+            ratio = t_live / max(t_free, 1.0)           # vs an empty road (kept for the API)
+            vs_usual = t_live / max(t_prior, 1e-6)      # vs a normal day at this hour
 
             times[e] = t_live
             meta[e] = {
                 "n_veh": n_veh,
                 "speed_kmh": round((length_m / max(t_live, 0.5)) * 3.6, 1),
                 "ratio": round(ratio, 2),
+                "vs_usual": round(vs_usual, 2),
                 "conf": round(conf, 2),
-                "band": (
-                    "standstill" if ratio >= 2.5
-                    else "red" if ratio >= 1.8
-                    else "amber" if ratio >= 1.3
-                    else "green"
-                ),
+                "band": congestion_band(t_live, t_prior),
                 "source": "real" if "real" in sources else "sim",
             }
-            if ratio >= SPILLOVER_RATIO:
+            if vs_usual >= SPILLOVER_RATIO:
                 severe_edges.append((e, max(0.0, t_live - t_prior)))
 
         # 1-hop upstream queue spillover behind severe jams
@@ -375,17 +405,24 @@ class LiveTrafficEngine:
                     e_in = (pred, u, k_in)
                     if e_in in meta and meta[e_in]["conf"] >= 0.4:
                         continue
-                    t_base = times.get(e_in, travel_time.edge_seconds(d_in, hour, rain_mm_h=rain_mm_h))
-                    t_spill = t_base + excess_s * SPILLOVER_DECAY
+                    t_usual_in = travel_time.edge_seconds(d_in, hour, rain_mm_h=rain_mm_h)
+                    t_base = times.get(e_in, t_usual_in)
+                    # A queue cannot move slower than a crawl: without this cap a very short road
+                    # (10 m) took the whole delay of a long jammed road and showed 0.2 km/h.
+                    crawl_s = self._edge_length[e_in] / MIN_SPEED_MPS
+                    t_spill = min(t_base + excess_s * SPILLOVER_DECAY, max(t_base, crawl_s))
                     t_free_in = max(1.0, float(d_in.get("travel_time", 10.0)))
                     ratio_in = t_spill / t_free_in
                     times[e_in] = t_spill
+                    band_in = congestion_band(t_spill, t_usual_in)
                     meta[e_in] = {
                         "n_veh": meta[e_in]["n_veh"] if e_in in meta else 0,
                         "speed_kmh": round((self._edge_length[e_in] / max(t_spill, 0.5)) * 3.6, 1),
                         "ratio": round(ratio_in, 2),
+                        "vs_usual": round(t_spill / max(t_usual_in, 1e-6), 2),
                         "conf": 0.35,
-                        "band": "red" if ratio_in >= 1.8 else "amber" if ratio_in >= 1.3 else "green",
+                        # An estimated queue, not observed: at most red, never "standstill".
+                        "band": "red" if band_in == "standstill" else band_in,
                         "source": "spillover",
                     }
 
@@ -410,7 +447,7 @@ class LiveTrafficEngine:
             _, meta = self._compute_snapshot_locked(h, rain_mm_h)
             segments = []
             for e, m in meta.items():
-                if m["ratio"] < 1.25:
+                if m["band"] == "green":  # moving as on a normal day for this hour: nothing to draw
                     continue
                 segments.append({
                     "edge": [int(e[0]), int(e[1]), int(e[2])],
@@ -422,7 +459,7 @@ class LiveTrafficEngine:
                     "source": m["source"],
                 })
             # Sort worst congestion first and cap payload size
-            segments.sort(key=lambda s: -s["ratio"])
+            segments.sort(key=lambda s: -meta[(s["edge"][0], s["edge"][1], s["edge"][2])]["vs_usual"])
             segments = segments[:limit]
 
             real_s = sum(1 for v in self._sessions.values() if v.get("source") == "real")

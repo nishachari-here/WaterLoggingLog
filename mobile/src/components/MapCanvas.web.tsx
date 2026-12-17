@@ -85,7 +85,7 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
       if (!position || !liveMarkerRef.current) return;
       liveMarkerRef.current.setLatLng([position.latitude, position.longitude]);
       if (liveHeadingElRef.current && position.heading !== undefined) {
-        liveHeadingElRef.current.style.transform = `rotate(${position.heading}deg)`;
+        liveHeadingElRef.current.style.transform = carTransform(position.heading);
       }
     },
   }));
@@ -212,7 +212,7 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
     if (liveMarkerRef.current && liveColorRef.current === liveMarker.color) {
       liveMarkerRef.current.setLatLng(toLatLng(liveMarker.coordinate));
       if (liveHeadingElRef.current && liveMarker.heading !== undefined) {
-        liveHeadingElRef.current.style.transform = `rotate(${liveMarker.heading}deg)`;
+        liveHeadingElRef.current.style.transform = carTransform(liveMarker.heading);
       }
       return;
     }
@@ -297,6 +297,12 @@ function zoomForDelta(latitudeDelta: number): number {
   return Math.max(4, Math.min(18, Math.log2(360 / Math.max(latitudeDelta, 0.0001))));
 }
 
+function carTransform(heading?: number): string {
+  if (heading === undefined) return "none";
+  const h = ((heading % 360) + 360) % 360;
+  return h > 0 && h < 180 ? "scaleX(-1)" : "none";
+}
+
 function liveMarkerIcon(marker: MapCanvasProps["markers"][number]): {
   icon: L.DivIcon;
   headingEl: HTMLDivElement;
@@ -308,15 +314,13 @@ function liveMarkerIcon(marker: MapCanvasProps["markers"][number]): {
   halo.className = "live-map-halo";
   root.appendChild(halo);
 
+  // A car instead of a dot. The emoji is drawn side-on facing left, so it is mirrored when the
+  // car heads east instead of being rotated (rotating a side-on car turns it upside down).
   const headingEl = document.createElement("div");
-  headingEl.className = "live-map-heading";
-  headingEl.style.transform = `rotate(${marker.heading ?? 0}deg)`;
+  headingEl.className = "live-map-car";
+  headingEl.textContent = "\u{1F697}";
+  headingEl.style.transform = carTransform(marker.heading);
   root.appendChild(headingEl);
-
-  const core = document.createElement("span");
-  core.className = "live-map-core";
-  core.style.backgroundColor = marker.color;
-  root.appendChild(core);
 
   return {
     icon: L.divIcon({

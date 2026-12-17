@@ -133,11 +133,35 @@ class TrafficSimulator:
             }
         return {"ok": True, "injected_edges": n, "jam": self._active_jams[preset_key]}
 
-    def inject_route_jam(self, edges: List[Tuple[int, int, int]], speed_kmh: float = 5.0, label: str = "Live Jam Ahead") -> dict:
-        """Inject a realistic jam on a slice of edges ahead of an active navigator."""
+    def inject_route_jam(
+        self,
+        edges: List[Tuple[int, int, int]],
+        speed_kmh: float = 5.0,
+        label: str = "Live Jam Ahead",
+        start_offset_m: float = 0.0,
+        length_m: Optional[float] = None,
+    ) -> dict:
+        """Inject a realistic jam on a slice of edges ahead of an active navigator.
+
+        edges: the route ahead of the driver, in driving order. start_offset_m / length_m pick the
+        jammed stretch by distance along it, so the jam starts far enough ahead that the driver can
+        still turn off before reaching it (a jam right in front of the car leaves no junction to
+        turn at, and the car crawls through the queue even after the reroute)."""
         valid = [tuple(e) for e in edges if tuple(e) in self.router.g.edges]
         if not valid:
             return {"ok": False, "injected_edges": 0}
+        if start_offset_m > 0 or length_m:
+            picked, along = [], 0.0
+            end_m = start_offset_m + (length_m or float("inf"))
+            for e in valid:
+                if start_offset_m <= along < end_m:
+                    picked.append(e)
+                along += float(self.router.g.edges[e].get("length", 0.0))
+            if picked:  # a route shorter than the offset keeps the old behaviour: jam what was sent
+                valid = picked
+        # One demo jam at a time: each press used to add another jam that lasted 10 minutes, so after a
+        # few presses the new route ran into an older jam and no switch was offered.
+        self.live_traffic.clear_tag("ahead")
         n = self.live_traffic.inject_jam(valid, speed_kmh=speed_kmh, n_vehicles=12, tag="ahead")
         with self._lock:
             self._active_jams["ahead"] = {
@@ -147,7 +171,15 @@ class TrafficSimulator:
                 "speed_kmh": speed_kmh,
                 "injected_at": round(time.time(), 1),
             }
-        return {"ok": True, "injected_edges": n, "jam": self._active_jams["ahead"]}
+        return {"ok": True, "injected_edges": n, "jam": self._active_jams["ahead"],
+                "latlon": self.router._edges_to_latlon(valid)}  # so the app draws exactly the jammed stretch
+
+    def clear_ahead_jam(self) -> dict:
+        """Remove only the 'Jam ahead' demo jam (the app calls this when a trip ends)."""
+        self.live_traffic.clear_tag("ahead")
+        with self._lock:
+            self._active_jams.pop("ahead", None)
+        return self.status()
 
     def clear_jams(self) -> dict:
         with self._lock:

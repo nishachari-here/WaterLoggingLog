@@ -182,12 +182,15 @@ export function setDemoKey(key: string) {
 export function controlTrafficSim(
   baseUrl: string,
   payload: {
-    action: "start" | "stop" | "inject_preset" | "inject_route" | "clear";
+    action: "start" | "stop" | "inject_preset" | "inject_route" | "clear" | "clear_ahead";
     n_vehicles?: number;
     preset?: string;
     edges?: [number, number, number][];
     speed_kmh?: number;
     label?: string;
+    start_offset_m?: number;
+    length_m?: number;
+    nav?: Record<string, unknown>;
   },
 ): Promise<any> {
   return requestJson<any>(`${cleanUrl(baseUrl)}/api/traffic/sim`, {

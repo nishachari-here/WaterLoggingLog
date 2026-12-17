@@ -886,12 +886,24 @@ class TelemetryPing(BaseModel):
 
 
 class SimRequest(BaseModel):
-    action: Literal["start", "stop", "inject_preset", "inject_route", "clear"]
+    action: Literal["start", "stop", "inject_preset", "inject_route", "clear", "clear_ahead"]
     n_vehicles: int = Field(80, ge=10, le=250)
     preset: Optional[str] = None
     edges: Optional[list[list[int]]] = None
     speed_kmh: float = Field(5.5, ge=2.0, le=40.0)
     label: str = "Live Jam Ahead"
+    # inject_route: where the jam starts and how long it is, in metres along `edges` (the route ahead)
+    start_offset_m: float = Field(0.0, ge=0.0, le=5000.0)
+    length_m: Optional[float] = Field(None, ge=100.0, le=5000.0)
+    # inject_route: the driver's navigation-step request (position, destination, route, mode). With it
+    # the server places the jam where the driver can still go round it (see JAM_TRY_OFFSETS_M).
+    nav: Optional[dict] = None
+
+
+# "Jam ahead" demo: where to try putting the jam (metres ahead along the route), first that works wins.
+# On some stretches (Sarjapur Road between St. John's and Agara) the arterial map has no road around a
+# jam starting 1 km ahead, so the app showed "+16 min" and kept the driver in it.
+JAM_TRY_OFFSETS_M = (1000.0, 1500.0, 2000.0, 3000.0, 600.0)
 
 
 class NavStepRequest(BaseModel):
@@ -961,6 +973,8 @@ def traffic_sim_control(req: SimRequest, x_demo_key: Optional[str] = Header(None
         return traffic_sim.stop()
     if req.action == "clear":
         return traffic_sim.clear_jams()
+    if req.action == "clear_ahead":  # only the "Jam ahead" demo jam, when a trip ends
+        return traffic_sim.clear_ahead_jam()
     if req.action == "inject_preset":
         if not req.preset:
             raise HTTPException(400, "preset is required")
@@ -971,10 +985,42 @@ def traffic_sim_control(req: SimRequest, x_demo_key: Optional[str] = Header(None
     if req.action == "inject_route":
         if not req.edges:
             raise HTTPException(400, "edges list is required")
-        return traffic_sim.inject_route_jam(
-            [tuple(e) for e in req.edges], speed_kmh=req.speed_kmh, label=req.label
-        )
+        edges = [tuple(e) for e in req.edges]
+        if req.nav is None:
+            return traffic_sim.inject_route_jam(edges, speed_kmh=req.speed_kmh, label=req.label,
+                                                start_offset_m=req.start_offset_m, length_m=req.length_m)
+        return _inject_jam_with_a_way_round(req, edges)
     raise HTTPException(400, "unknown action")
+
+
+def _inject_jam_with_a_way_round(req: SimRequest, edges):
+    """Try each offset in JAM_TRY_OFFSETS_M; keep the first jam the rerouter can steer the driver around
+    (a switch is recommended at the driver's position). If none can, keep the first offset."""
+    try:
+        ctx = NavStepRequest(**(req.nav | {"session_id": f"jam-check-{time.time_ns()}", "speed_mps": None,
+                                           "source": "sim", "last_reroute_ts": 0.0}))
+    except Exception as e:
+        raise HTTPException(400, f"invalid nav context: {e}")
+    # Measure "ahead" from where the car is now, not from the edge list the app sent: the app's idea of
+    # its position comes from the last navigation step, up to 4 s old, and at 16x fast-forward the car
+    # has moved several hundred metres since, so a jam "1 km ahead" landed right on the car.
+    traffic_sim.clear_ahead_jam()
+    here = navigation_step(ctx)
+    route = [tuple(e) for e in ctx.active_route_edges]
+    idx = here.get("curr_edge_idx")
+    if here.get("on_route") and isinstance(idx, int) and 0 <= idx < len(route) - 1:
+        edges = route[idx + 1:]
+    offsets = (req.start_offset_m,) + tuple(o for o in JAM_TRY_OFFSETS_M if o != req.start_offset_m)
+    for offset in offsets:
+        res = traffic_sim.inject_route_jam(edges, speed_kmh=req.speed_kmh, label=req.label,
+                                           start_offset_m=offset, length_m=req.length_m)
+        if not res.get("ok"):
+            continue
+        if navigation_step(ctx).get("recommended_switch"):
+            return res | {"start_offset_m": offset, "way_round": True}
+    res = traffic_sim.inject_route_jam(edges, speed_kmh=req.speed_kmh, label=req.label,
+                                       start_offset_m=offsets[0], length_m=req.length_m)
+    return res | {"start_offset_m": offsets[0], "way_round": False}
 
 
 @app.post("/api/navigation/step")

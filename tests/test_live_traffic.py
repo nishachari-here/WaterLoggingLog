@@ -82,6 +82,34 @@ def test_injected_jam_appears_as_a_slow_road_and_spills_back_only_behind_it():
     assert (C, B, 0) not in t, "the opposite carriageway is not jammed"
 
 
+def test_a_car_moving_at_the_usual_evening_speed_is_not_drawn_as_congested():
+    """At 6 pm the usual traffic is already ~2.5x slower than an empty road. Colouring against an empty
+    road turned every road a car had driven on red, including the demo car's own trail."""
+    from pipeline import travel_time
+    eng = LiveTrafficEngine(two_way_road())
+    d = eng.g.edges[(A, B, 0)]
+    usual_mps = 542.0 / travel_time.edge_seconds(d, 18, rain_mm_h=0.0)
+    eng.ingest_ping("car", LAT, 77.6025, speed_mps=usual_mps, heading_deg=90.0, accuracy_m=5.0)
+    snap = eng.snapshot_for_map(hour=18, rain_mm_h=0.0)
+    assert snap["segments"] == [], "a road moving as on a normal evening has nothing to colour"
+
+
+def test_a_real_jam_is_still_drawn_red_and_its_queue_is_never_standstill():
+    eng = LiveTrafficEngine(two_way_road())
+    eng.inject_jam([(B, C, 0)], speed_kmh=5.0, n_vehicles=10)
+    bands = {tuple(s["edge"]): (s["band"], s["source"]) for s in eng.snapshot_for_map(hour=18)["segments"]}
+    assert bands[(B, C, 0)][0] in ("red", "standstill")
+    assert bands.get((A, B, 0), ("green", ""))[0] != "standstill", "the estimated queue behind it is at most red"
+
+
+def test_congestion_band_compares_with_the_usual_time():
+    band = live_traffic.congestion_band
+    assert band(100, 100) == "green"
+    assert band(140, 100) == "amber"
+    assert band(200, 100) == "red"
+    assert band(300, 100) == "standstill"
+
+
 # ---------------- in-trip rerouter ----------------
 def junction_router():
     """S -> M -> X, then X -> Y -> T (main road) or X -> N -> T (side road, a little longer)."""
@@ -132,3 +160,47 @@ def test_a_recent_switch_suppresses_a_new_suggestion_unless_it_avoids_flooding()
     res = step(r, coords, live_times={(X, Y, 0): 1500.0}, last_reroute_ts=1000.0 - 30.0)
     assert res["recommended_switch"] is None
     assert res["alternatives"], "the alternative is still listed, only not pushed"
+
+
+def test_jam_ahead_starts_far_enough_ahead_to_turn_off_before_it():
+    """'Jam ahead' sends the whole route ahead with start_offset_m: the jam must start past the junction
+    X (434 m from S), not on the first segments, or the car is already in the queue when it reroutes."""
+    from pipeline.traffic_sim import TrafficSimulator
+    r, _ = junction_router()
+    eng = LiveTrafficEngine(r.g)
+    sim = TrafficSimulator(r, eng)
+    route = [(S, M, 0), (M, X, 0), (X, Y, 0), (Y, T, 0)]
+    res = sim.inject_route_jam(route, speed_kmh=4.5, start_offset_m=434, length_m=1000)
+    jammed = set(eng.live_edge_times(hour=12))
+    assert res["ok"] and {(X, Y, 0), (Y, T, 0)} <= jammed
+    assert (S, M, 0) not in jammed, "the jam starts past the junction, not at the car"
+    # (M, X) may carry the queue behind the jam (one-hop spillover), as on a real road
+    assert len(res["latlon"]) >= 2, "the app gets the jammed stretch to draw"
+
+
+def test_a_trip_waiting_at_its_start_is_not_counted_as_a_standstill_car():
+    """Before the drive starts the app re-sends the start point every 4 s with no speed. That is not a
+    car in a jam: it made the first road 'standstill' and suggested a reroute the moment GO was pressed."""
+    eng = LiveTrafficEngine(two_way_road())
+    now = time.time()
+    for i in range(5):
+        eng.ingest_ping("trip", LAT, 77.6025, speed_mps=None, heading_deg=None, accuracy_m=8.0, ts=now + 4 * i)
+    assert eng.live_edge_times(hour=18) == {}
+    stuck = LiveTrafficEngine(two_way_road())  # a phone that reports its own speed of 0 still counts
+    stuck.ingest_ping("car", LAT, 77.6025, speed_mps=0.0, heading_deg=90.0, accuracy_m=8.0, ts=now)
+    assert stuck.live_edge_times(hour=18)
+
+
+def test_a_new_jam_ahead_replaces_the_previous_one_and_end_clears_it():
+    """Each press used to add a jam lasting 10 minutes: after a few presses the new route ran into an
+    older jam. Now a press replaces the last demo jam, and ending the trip removes it."""
+    from pipeline.traffic_sim import TrafficSimulator
+    r, _ = junction_router()
+    eng = LiveTrafficEngine(r.g)
+    sim = TrafficSimulator(r, eng)
+    sim.inject_route_jam([(X, N, 0)], speed_kmh=4.5)
+    sim.inject_route_jam([(Y, T, 0)], speed_kmh=4.5)
+    jammed = set(eng.live_edge_times(hour=12))
+    assert (Y, T, 0) in jammed and (X, N, 0) not in jammed
+    sim.clear_ahead_jam()
+    assert eng.live_edge_times(hour=12) == {}

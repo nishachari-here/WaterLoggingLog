@@ -117,6 +117,10 @@ const DEMAND_LEVELS = [
 ];
 
 const RAIN_LEVELS = [0, 30, 50, 75];
+const SIM_SPEEDUPS = [1, 4, 8, 16, 32, 64];
+const JAM_DEMO_SPEEDUP = 4; // "Jam ahead" drops the simulated drive to this speed-up
+const JAM_START_AHEAD_M = 1000; // the injected jam starts this far ahead of the car...
+const JAM_LENGTH_M = 1500; // ...and is this long
 const DAY_LABELS = ["Today", "Tomorrow", "+2 days", "+3 days"];
 const TRAFFIC_PERIODS: { value: TrafficPeriod; label: string }[] = [
   { value: "current", label: "Current" },
@@ -303,6 +307,14 @@ export default function RouteScreen(props: Props) {
   const [lastRerouteTs, setLastRerouteTs] = useState(0);
   const [simDriving, setSimDriving] = useState(false);
   const [simSpeedKmh, setSimSpeedKmh] = useState(0);
+  // Fast-forward for the simulated drive: at real road speed a 20 km trip takes an hour on screen.
+  // The car still follows each road's own speed; only the clock runs faster.
+  const [simSpeedup, setSimSpeedup] = useState(SIM_SPEEDUPS[3]);
+  const simSpeedupRef = useRef(simSpeedup);
+  const jamPrevSpeedupRef = useRef<number | null>(null); // speed-up to restore after a jam reroute
+  useEffect(() => {
+    simSpeedupRef.current = simSpeedup;
+  }, [simSpeedup]);
   const [jamHighlightLines, setJamHighlightLines] = useState<[number, number][][]>([]);
   const [switchCountdown, setSwitchCountdown] = useState<number | null>(null);
   const [undoBanner, setUndoBanner] = useState<{
@@ -704,6 +716,11 @@ export default function RouteScreen(props: Props) {
     setDismissedSwitchId(null);
     setSwitchCountdown(null);
     setNavStep((prev) => (prev ? { ...prev, recommended_switch: null, alternatives: [] } : prev));
+    // "Jam ahead" slowed the simulated drive so the switch could be seen; back to full speed now.
+    if (jamPrevSpeedupRef.current !== null) {
+      setSimSpeedup(jamPrevSpeedupRef.current);
+      jamPrevSpeedupRef.current = null;
+    }
     if (prevRoute) {
       setUndoBanner({
         prevRoute,
@@ -853,6 +870,7 @@ export default function RouteScreen(props: Props) {
     const stepFrame = (now: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastFrameTs) / 1000));
       lastFrameTs = now;
+      const simDt = dt * simSpeedupRef.current; // simulated seconds this frame (fast-forward)
 
       const route = activeNavRouteRef.current;
       const pts = route?.latlon as [number, number][] | undefined;
@@ -910,9 +928,9 @@ export default function RouteScreen(props: Props) {
       // Rate-limited acceleration and braking instead of a per-tick fraction of the gap.
       const dv = targetMps - cur.speedMps;
       const rate = dv >= 0 ? 2.0 : 3.5; // m/s^2
-      cur.speedMps = Math.max(0.8, cur.speedMps + Math.max(-rate * dt, Math.min(rate * dt, dv)));
+      cur.speedMps = Math.max(0.8, cur.speedMps + Math.max(-rate * simDt, Math.min(rate * simDt, dv)));
 
-      cur.segProgressKm += (cur.speedMps * dt) / 1000;
+      cur.segProgressKm += (cur.speedMps * simDt) / 1000;
       while (cur.segIdx < geom.segKm.length && cur.segProgressKm >= geom.segKm[cur.segIdx]) {
         cur.segProgressKm -= geom.segKm[cur.segIdx];
         cur.segIdx += 1;
@@ -1131,6 +1149,11 @@ export default function RouteScreen(props: Props) {
   };
 
   const endNavigation = () => {
+    // A demo jam from "Jam ahead" would otherwise stay on the server for 10 minutes and bend the
+    // next trip's routes; the next demo should start from clean roads.
+    if (jamHighlightLines.length > 0) {
+      controlTrafficSim(props.baseUrl, { action: "clear_ahead" }).catch(() => {});
+    }
     setActiveGo(false);
     setLivePos(null);
     setFollowUser(true);
@@ -1991,6 +2014,21 @@ export default function RouteScreen(props: Props) {
               </Pressable>
             )}
 
+            {liveTraffic?.show_simulate_drive !== false && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Simulated drive runs ${simSpeedup} times faster than real time. Tap to change.`}
+                onPress={() =>
+                  setSimSpeedup((v) => SIM_SPEEDUPS[(SIM_SPEEDUPS.indexOf(v) + 1) % SIM_SPEEDUPS.length])
+                }
+              >
+                <GlassSurface theme={theme} style={styles.recenterPill}>
+                  <Ionicons name="play-forward" size={16} color={theme.accent} />
+                  <Text style={[styles.recenterTxt, { color: theme.accent }]}>{simSpeedup}×</Text>
+                </GlassSurface>
+              </Pressable>
+            )}
+
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Inject simulated live jam ahead on current route"
@@ -2003,31 +2041,55 @@ export default function RouteScreen(props: Props) {
                   setTimeout(() => setJamFeedback(null), 2000);
                   return;
                 }
-                // Anchor jam directly AHEAD of the moving car (past the 150m branch junction)
+                // Slow the fast-forward so the car reaches the next junction only after the reroute
+                // countdown: at 16x and above it drove into the jam before the switch could happen.
+                // The previous speed comes back once the car has switched (handleSwitchToAlternative).
+                if (simDriving && simSpeedupRef.current > JAM_DEMO_SPEEDUP) {
+                  jamPrevSpeedupRef.current = simSpeedupRef.current;
+                }
+                setSimSpeedup((v) => Math.min(v, JAM_DEMO_SPEEDUP));
                 const approxFrac =
                   pts.length > 1 ? Math.min(0.85, simCursorRef.current.segIdx / (pts.length - 1)) : 0;
                 const currEdgeIdx =
                   navStepRef.current?.curr_edge_idx !== undefined
                     ? navStepRef.current.curr_edge_idx
                     : Math.floor(approxFrac * edges.length);
-                const start = Math.min(Math.max(1, currEdgeIdx + 2), Math.max(1, edges.length - 2));
-                const end = Math.min(edges.length, start + Math.max(4, Math.min(10, Math.floor((edges.length - start) * 0.6))));
-
-                if (pts.length >= 4) {
-                  const pBase = Math.max(simCursorRef.current.segIdx + 2, Math.floor((start / edges.length) * pts.length));
-                  const pEnd = Math.min(pts.length, Math.max(pBase + 2, Math.floor((end / edges.length) * pts.length)));
-                  if (pBase < pEnd) {
-                    setJamHighlightLines((prev) => [...prev, pts.slice(pBase, pEnd)]);
-                  }
-                }
+                // Send the whole route ahead; the server jams a stretch starting JAM_START_AHEAD_M along
+                // it, like a real early warning. Starting the jam 2 segments ahead put the car in its
+                // queue before the switch, so it crawled at 5 km/h even on the new route.
+                const ahead = edges.slice(Math.min(currEdgeIdx + 1, edges.length - 1));
+                // The trip as the rerouter sees it, so the server can place the jam where the driver
+                // can still go round it (some stretches have no road around a jam 1 km ahead).
+                const pos = livePosRef.current;
+                const lastPt = pts[pts.length - 1];
+                const nav = pos
+                  ? {
+                      lat: pos.latitude,
+                      lon: pos.longitude,
+                      dest_coords: [props.destPlace.lat ?? lastPt[0], props.destPlace.lon ?? lastPt[1]],
+                      active_route_edges: edges,
+                      mode: props.mode,
+                      risk_source: "ml",
+                      ml_day: props.mlDay,
+                      rain_today: props.rainToday,
+                      blockage: props.blockage,
+                    }
+                  : undefined;
                 setJamFeedback("Injecting...");
                 try {
-                  await controlTrafficSim(props.baseUrl, {
+                  const res = await controlTrafficSim(props.baseUrl, {
                     action: "inject_route",
-                    edges: edges.slice(start, end),
+                    edges: ahead,
                     speed_kmh: 4.5,
                     label: "Live Jam Ahead",
+                    start_offset_m: JAM_START_AHEAD_M,
+                    length_m: JAM_LENGTH_M,
+                    nav,
                   });
+                  if (Array.isArray(res?.latlon) && res.latlon.length > 1) {
+                    // The server keeps one demo jam at a time, so the map does too.
+                    setJamHighlightLines([res.latlon as [number, number][]]);
+                  }
                   lastRerouteTsRef.current = 0;
                   setLastRerouteTs(0);
                   setDismissedSwitchId(null);

@@ -18,7 +18,7 @@ from shapely.geometry import LineString, Point
 from shapely.ops import transform as shp_transform
 
 import config
-from pipeline import osm
+from pipeline import live_traffic, osm
 from pipeline import travel_time
 
 RED_RADIUS_M = 180
@@ -37,6 +37,7 @@ ALT_TRIES = 10
 ALT_PENALTY = 1.45
 MAX_OVERLAP = 0.65
 MAX_ALT_SLOWDOWN = 1.35      # alternative B/C must stay within 1.35x of best safe route (time & km)
+MAX_REQUIRED_SAVING_MIN = 5.0  # in-trip reroute: the saving asked for (12% of time left) is capped at this
 MAX_DETOUR_KM_RATIO = 1.45   # never detour more than +45% distance (or +3 km on short trips)
 MAX_DETOUR_KM_SLACK = 3.0
 MAX_DETOUR_MIN_RATIO = 1.50  # never detour more than +50% time (or +6 min on short trips)
@@ -562,12 +563,14 @@ class Router:
                     continue
                 d = self.g.edges[e]
                 t_free = max(1.0, float(d.get("travel_time", 10.0)))
-                ratio = live_times[e] / t_free
-                if ratio >= 1.3:
+                t_usual = travel_time.edge_seconds(d, h, rain_mm_h=rain_mm_h)
+                # Coloured against a normal day at this hour, not an empty road (see live_traffic.congestion_band)
+                band = live_traffic.congestion_band(live_times[e], t_usual)
+                if band != "green":
                     active_live_segments.append({
                         "latlon": self._edges_to_latlon([e]),
-                        "ratio": round(ratio, 2),
-                        "band": "standstill" if ratio >= 2.5 else "red" if ratio >= 1.8 else "amber",
+                        "ratio": round(live_times[e] / t_free, 2),
+                        "band": band,
                     })
 
         # Find lookahead branch junction (>= 150m ahead so we never propose impossible U-turns)
@@ -666,7 +669,9 @@ class Router:
         cooldown_ok = (now - float(last_reroute_ts or 0.0)) >= 90.0
         if alternatives:
             best_alt = alternatives[0]
-            min_save = max(2.5, 0.12 * rem_min)
+            # At least 2.5 min and 12% of the time left, but never more than 5 min: on a 90-min trip
+            # 12% is 11 min, so a reroute saving 9 min around a jam was never suggested.
+            min_save = max(2.5, min(0.12 * rem_min, MAX_REQUIRED_SAVING_MIN))
             if best_alt["avoids_flood"] or (cooldown_ok and best_alt["delta_min"] <= -min_save):
                 recommended_switch = best_alt
 

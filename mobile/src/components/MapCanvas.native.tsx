@@ -38,8 +38,8 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
           latitude: position.latitude,
           longitude: position.longitude,
         },
-        ...(position.heading !== undefined ? { rotation: position.heading } : {}),
       });
+      // The car emoji is mirrored by heading in MapMarkerView, not rotated (a side-on car would turn upside down).
     },
   }));
 
@@ -90,13 +90,11 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
           coordinate={marker.coordinate}
           title={marker.title}
           description={marker.description}
-          flat={marker.kind === "live"}
-          rotation={marker.kind === "live" ? marker.heading : undefined}
           anchor={{
             x: 0.5,
             y: marker.kind === "live" || marker.endpointRole === "start" ? 0.5 : 1,
           }}
-          tracksViewChanges={false}
+          tracksViewChanges={marker.kind === "live"}
           zIndex={marker.kind === "live" ? 20 : marker.kind === "endpoint" ? 10 : 1}
         >
           <MapMarkerView marker={marker} />
@@ -133,9 +131,11 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
 
 function MapMarkerView({ marker }: { marker: MapCanvasProps["markers"][number] }) {
   if (marker.kind === "live") {
+    const h = (((marker.heading ?? 0) % 360) + 360) % 360;
+    const facingEast = h > 0 && h < 180; // the emoji faces left (west) by default
     return (
       <View style={styles.liveHalo}>
-        <View style={[styles.liveCore, { backgroundColor: marker.color }]} />
+        <Text style={[styles.liveCar, facingEast && { transform: [{ scaleX: -1 }] }]}>{"\u{1F697}"}</Text>
       </View>
     );
   }
@@ -269,6 +269,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  liveCar: { fontSize: 28, lineHeight: 34 },
   liveCore: {
     width: 22,
     height: 22,
