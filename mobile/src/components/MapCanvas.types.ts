@@ -46,6 +46,7 @@ export interface MapMarkerOverlay {
   label: string;
   title: string;
   description?: string;
+  heading?: number;
 }
 
 export interface MapBubbleOverlay {
@@ -71,11 +72,15 @@ export interface MapCanvasHandle {
   ): void;
   setCamera(camera: MapCamera): void;
   animateCamera(camera: MapCamera, options?: { duration?: number }): void;
+  updateLivePosition?(
+    position: { latitude: number; longitude: number; heading?: number } | null,
+  ): void;
 }
 
 export interface MapCanvasProps {
   initialRegion: MapRegion;
   isDark: boolean;
+  reduceMotion?: boolean;
   style?: StyleProp<ViewStyle>;
   circles: MapCircleOverlay[];
   lines: MapLineOverlay[];
