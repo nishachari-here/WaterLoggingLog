@@ -204,6 +204,34 @@ function remainingRouteKm(
   return rem;
 }
 
+/**
+ * Slice a route polyline so only the portion AHEAD of `pos` is rendered (no trail left behind).
+ * When `hintSegIdx` is provided (e.g. from the simulator cursor), starts directly from that segment.
+ */
+function trimPolylineFromPos(
+  latlon: [number, number][],
+  pos: { latitude: number; longitude: number } | null,
+  hintSegIdx?: number,
+): [number, number][] {
+  if (!pos || latlon.length < 2) return latlon;
+  let segIdx = 0;
+  if (hintSegIdx !== undefined && hintSegIdx >= 0 && hintSegIdx < latlon.length - 1) {
+    segIdx = hintSegIdx;
+  } else {
+    let bestDist = Infinity;
+    for (let i = 0; i < latlon.length; i++) {
+      const d = haversineKm(pos.latitude, pos.longitude, latlon[i][0], latlon[i][1]);
+      if (d < bestDist) {
+        bestDist = d;
+        segIdx = i;
+      }
+    }
+    if (bestDist > 0.5) return latlon;
+    segIdx = Math.min(segIdx, latlon.length - 2);
+  }
+  return [[pos.latitude, pos.longitude], ...latlon.slice(segIdx + 1)];
+}
+
 function Stepper({
   theme,
   label,
@@ -276,8 +304,17 @@ export default function RouteScreen(props: Props) {
   const [simDriving, setSimDriving] = useState(false);
   const [simSpeedKmh, setSimSpeedKmh] = useState(0);
   const [jamHighlightLines, setJamHighlightLines] = useState<[number, number][][]>([]);
+  const [switchCountdown, setSwitchCountdown] = useState<number | null>(null);
+  const [undoBanner, setUndoBanner] = useState<{
+    prevRoute: { latlon: [number, number][]; edges: [number, number, number][] };
+    savedMin: number;
+    reason: string;
+  } | null>(null);
+  const [jamFeedback, setJamFeedback] = useState<string | null>(null);
   const navSessionIdRef = useRef("");  // set in beginNavigation, one id per trip
   const lastCameraUpdateRef = useRef(0);
+  const lastRerouteTsRef = useRef(0);
+  const runNavStepRef = useRef<(() => Promise<void>) | null>(null);
   const simCursorRef = useRef<{ segIdx: number; segProgressKm: number; speedMps: number; heading: number }>({
     segIdx: 0,
     segProgressKm: 0,
@@ -637,8 +674,9 @@ export default function RouteScreen(props: Props) {
     };
   }, [showLiveTraffic, props.baseUrl]);
 
-  // Switch active route seamlessly to a dynamic branch-ahead alternative
+  // Switch active route seamlessly to a dynamic branch-ahead alternative (records previous route for Undo)
   const handleSwitchToAlternative = useCallback((alt: DynamicAlternative) => {
+    const prevRoute = activeNavRouteRef.current;
     const pos = livePosRef.current;
     let bestIdx = 0;
     if (pos && alt.latlon.length > 1) {
@@ -657,12 +695,88 @@ export default function RouteScreen(props: Props) {
       speedMps: simCursorRef.current.speedMps,
       heading: simCursorRef.current.heading,
     };
-    setActiveNavRoute({ latlon: alt.latlon, edges: alt.edges });
-    setLastRerouteTs(Date.now() / 1000);
+    const nextRoute = { latlon: alt.latlon, edges: alt.edges };
+    activeNavRouteRef.current = nextRoute;
+    setActiveNavRoute(nextRoute);
+    const nowSec = Date.now() / 1000;
+    lastRerouteTsRef.current = nowSec;
+    setLastRerouteTs(nowSec);
     setDismissedSwitchId(null);
+    setSwitchCountdown(null);
     setNavStep((prev) => (prev ? { ...prev, recommended_switch: null, alternatives: [] } : prev));
+    if (prevRoute) {
+      setUndoBanner({
+        prevRoute,
+        savedMin: Math.max(1, Math.round(Math.abs(alt.delta_min))),
+        reason: alt.reason,
+      });
+    }
     refreshLiveTraffic();
   }, []);
+
+  const handleUndoRouteSwitch = useCallback(() => {
+    if (!undoBanner) return;
+    const prev = undoBanner.prevRoute;
+    const pos = livePosRef.current;
+    let bestIdx = 0;
+    if (pos && prev.latlon.length > 1) {
+      let bestD = Infinity;
+      for (let i = 0; i < prev.latlon.length; i++) {
+        const d = haversineKm(pos.latitude, pos.longitude, prev.latlon[i][0], prev.latlon[i][1]);
+        if (d < bestD) {
+          bestD = d;
+          bestIdx = i;
+        }
+      }
+    }
+    simCursorRef.current = {
+      segIdx: Math.min(bestIdx, Math.max(0, prev.latlon.length - 2)),
+      segProgressKm: 0,
+      speedMps: simCursorRef.current.speedMps,
+      heading: simCursorRef.current.heading,
+    };
+    activeNavRouteRef.current = prev;
+    setActiveNavRoute(prev);
+    const nowSec = Date.now() / 1000;
+    lastRerouteTsRef.current = nowSec;
+    setLastRerouteTs(nowSec);
+    setUndoBanner(null);
+  }, [undoBanner]);
+
+  // Auto-dismiss Undo toast after 5 seconds
+  useEffect(() => {
+    if (!undoBanner) return;
+    const t = setTimeout(() => setUndoBanner(null), 5000);
+    return () => clearTimeout(t);
+  }, [undoBanner]);
+
+  // 5-second countdown auto-switch when a better/safer route is recommended
+  const activeRecommendedSwitch =
+    activeGo &&
+    navStep?.recommended_switch &&
+    navStep.recommended_switch.id !== dismissedSwitchId
+      ? navStep.recommended_switch
+      : null;
+
+  useEffect(() => {
+    if (!activeRecommendedSwitch) {
+      setSwitchCountdown(null);
+      return;
+    }
+    let remaining = 5;
+    setSwitchCountdown(remaining);
+    const id = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearInterval(id);
+        setSwitchCountdown(null);
+        handleSwitchToAlternative(activeRecommendedSwitch);
+      } else {
+        setSwitchCountdown(remaining);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [activeRecommendedSwitch?.id, handleSwitchToAlternative]);
 
   // Start / stop real-time GPS tracking when GO navigation is active
   useEffect(() => {
@@ -842,7 +956,7 @@ export default function RouteScreen(props: Props) {
         setSimSpeedKmh(nextKmh);
       }
 
-      if (now - lastReactLivePosTs >= 1000) {
+      if (now - lastReactLivePosTs >= 200) {
         lastReactLivePosTs = now;
         setLivePos(nextPos);
       }
@@ -880,24 +994,29 @@ export default function RouteScreen(props: Props) {
           ml_day: props.mlDay,
           rain_today: props.rainToday,
           blockage: props.blockage,
-          last_reroute_ts: lastRerouteTs,
+          last_reroute_ts: lastRerouteTsRef.current,
           source: simDriving ? "sim" : "real",
         });
         if (cancelled) return;
         setNavStep(res);
         if (res.status === "rerouted_off_route" && res.active_route) {
+          activeNavRouteRef.current = res.active_route;
           setActiveNavRoute(res.active_route);
-          setLastRerouteTs(Date.now() / 1000);
+          const nowSec = Date.now() / 1000;
+          lastRerouteTsRef.current = nowSec;
+          setLastRerouteTs(nowSec);
         }
       } catch {
         // Keep last good navigation step on transient network errors
       }
     };
 
+    runNavStepRef.current = runStep;
     runStep();
     const id = setInterval(runStep, 4000);
     return () => {
       cancelled = true;
+      runNavStepRef.current = null;
       clearInterval(id);
     };
   }, [
@@ -1018,8 +1137,13 @@ export default function RouteScreen(props: Props) {
     setActiveNavRoute(null);
     setNavStep(null);
     setDismissedSwitchId(null);
+    setSwitchCountdown(null);
+    setUndoBanner(null);
+    setJamFeedback(null);
+    setJamHighlightLines([]);
     setSimDriving(false);
     setSimSpeedKmh(0);
+    lastRerouteTsRef.current = 0;
     lastReroutePosition.current = null;
   };
 
@@ -1243,6 +1367,7 @@ export default function RouteScreen(props: Props) {
     destGapKm > ACCESS_LINE_MAX_KM ? `${destGapKm.toFixed(1)} km from your destination` : "",
   ].filter(Boolean).join(" and ");
   if (
+    !activeGo &&
     activeCard &&
     props.originPlace.lat !== undefined &&
     props.originPlace.lon !== undefined &&
@@ -1316,7 +1441,13 @@ export default function RouteScreen(props: Props) {
     });
   }
   if (activeGo && activeCard && displayActiveLatlon) {
-    const activeCoords = displayActiveLatlon.map(toMapPoint);
+    // Trim passed vertices so NO blue trail is left behind the moving user puck
+    const forwardLatlon = trimPolylineFromPos(
+      displayActiveLatlon,
+      livePos,
+      simDriving ? simCursorRef.current.segIdx : undefined,
+    );
+    const activeCoords = forwardLatlon.map(toMapPoint);
     mapLines.push({
       id: `selected-casing-${activeCard.key}`,
       coordinates: activeCoords,
@@ -1757,46 +1888,70 @@ export default function RouteScreen(props: Props) {
       {/* Active Navigation Mini-Bar (Apple HIG: ≥44pt touch targets, Switch/Keep reroute banner, Realistic Sim Drive) */}
       {!pinTarget && activeGo && activeCard && (
         <View style={[styles.sheetAnchor, wideLayout && styles.wideDirectionsAnchor]}>
-          {/* Non-blocking Frosted-Glass Switch / Keep Reroute Banner */}
-          {navStep?.recommended_switch &&
-            navStep.recommended_switch.id !== dismissedSwitchId && (
-              <GlassSurface theme={theme} style={styles.rerouteBanner}>
+          {/* Non-blocking Frosted-Glass Auto-Switch Countdown Banner (Keep / Switch now) */}
+          {activeRecommendedSwitch && (
+            <GlassSurface theme={theme} style={styles.rerouteBanner}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rerouteTitle, { color: theme.text }]}>
+                  {activeRecommendedSwitch.avoids_flood
+                    ? "Flooded road ahead · Detour ready"
+                    : `Faster route · Save ${Math.max(1, Math.round(Math.abs(activeRecommendedSwitch.delta_min)))} min`}
+                  {switchCountdown !== null ? ` · Switching in ${switchCountdown}s` : ""}
+                </Text>
+                <Text numberOfLines={1} style={[styles.rerouteSub, { color: theme.muted }]}>
+                  {activeRecommendedSwitch.reason} · {activeRecommendedSwitch.remaining_km.toFixed(1)} km
+                </Text>
+              </View>
+              <View style={styles.rerouteActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Keep current route"
+                  onPress={() => {
+                    setDismissedSwitchId(activeRecommendedSwitch.id);
+                    setSwitchCountdown(null);
+                    const nowSec = Date.now() / 1000;
+                    lastRerouteTsRef.current = nowSec;
+                    setLastRerouteTs(nowSec);
+                  }}
+                  style={[styles.keepBtn, { backgroundColor: theme.insetBg }]}
+                >
+                  <Text style={[styles.keepBtnTxt, { color: theme.text }]}>Keep</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Switch to faster alternative route now"
+                  onPress={() => handleSwitchToAlternative(activeRecommendedSwitch)}
+                  style={[styles.switchBtn, { backgroundColor: theme.goGreen }]}
+                >
+                  <Text style={styles.switchBtnTxt}>Switch now</Text>
+                </Pressable>
+              </View>
+            </GlassSurface>
+          )}
+
+          {/* Post-Switch Undo Toast (auto-dismisses after 5s) */}
+          {!activeRecommendedSwitch && undoBanner && (
+            <GlassSurface theme={theme} style={styles.rerouteBanner}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                 <View style={{ flex: 1 }}>
                   <Text style={[styles.rerouteTitle, { color: theme.text }]}>
-                    {navStep.recommended_switch.avoids_flood
-                      ? "Flooded road ahead · Detour ready"
-                      : `Faster route · Save ${Math.max(1, Math.round(Math.abs(navStep.recommended_switch.delta_min)))} min`}
+                    Route updated · Saved {undoBanner.savedMin} min
                   </Text>
                   <Text numberOfLines={1} style={[styles.rerouteSub, { color: theme.muted }]}>
-                    {navStep.recommended_switch.reason} · {navStep.recommended_switch.remaining_km.toFixed(1)} km
+                    {undoBanner.reason}
                   </Text>
                 </View>
-                <View style={styles.rerouteActions}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Keep current route"
-                    onPress={() => {
-                      setDismissedSwitchId(navStep.recommended_switch?.id ?? null);
-                      setLastRerouteTs(Date.now() / 1000);
-                    }}
-                    style={[styles.keepBtn, { backgroundColor: theme.insetBg }]}
-                  >
-                    <Text style={[styles.keepBtnTxt, { color: theme.text }]}>Keep</Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Switch to faster alternative route"
-                    onPress={() =>
-                      navStep.recommended_switch &&
-                      handleSwitchToAlternative(navStep.recommended_switch)
-                    }
-                    style={[styles.switchBtn, { backgroundColor: theme.goGreen }]}
-                  >
-                    <Text style={styles.switchBtnTxt}>Switch</Text>
-                  </Pressable>
-                </View>
-              </GlassSurface>
-            )}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Undo route switch"
+                  onPress={handleUndoRouteSwitch}
+                  style={[styles.keepBtn, { flex: 0, paddingHorizontal: 16, backgroundColor: theme.insetBg }]}
+                >
+                  <Text style={[styles.keepBtnTxt, { color: theme.accent }]}>Undo</Text>
+                </Pressable>
+              </View>
+            </GlassSurface>
+          )}
 
           {/* Quick GO Action Pills: Re-center, Realistic Simulated Drive, Inject Jam Ahead */}
           <View style={styles.goPillsRow}>
@@ -1840,33 +1995,57 @@ export default function RouteScreen(props: Props) {
               accessibilityRole="button"
               accessibilityLabel="Inject simulated live jam ahead on current route"
               onPress={async () => {
-                const edges = activeNavRoute?.edges ?? activeCard.edges ?? [];
-                const pts = activeNavRoute?.latlon ?? activeCard.latlon;
-                if (edges.length < 4) return;
-                const start = Math.max(1, Math.floor(edges.length * 0.25));
-                const end = Math.min(edges.length, Math.max(start + 3, Math.floor(edges.length * 0.6)));
-                if (pts.length >= 4) {
-                  const pStart = Math.max(1, Math.floor(pts.length * 0.25));
-                  const pEnd = Math.min(pts.length, Math.max(pStart + 2, Math.floor(pts.length * 0.6)));
-                  setJamHighlightLines((prev) => [...prev, pts.slice(pStart, pEnd)]);
+                const navRoute = activeNavRouteRef.current;
+                const edges = navRoute?.edges ?? activeCard.edges ?? [];
+                const pts = navRoute?.latlon ?? activeCard.latlon;
+                if (edges.length < 3) {
+                  setJamFeedback("Route too short");
+                  setTimeout(() => setJamFeedback(null), 2000);
+                  return;
                 }
+                // Anchor jam directly AHEAD of the moving car (past the 150m branch junction)
+                const approxFrac =
+                  pts.length > 1 ? Math.min(0.85, simCursorRef.current.segIdx / (pts.length - 1)) : 0;
+                const currEdgeIdx =
+                  navStepRef.current?.curr_edge_idx !== undefined
+                    ? navStepRef.current.curr_edge_idx
+                    : Math.floor(approxFrac * edges.length);
+                const start = Math.min(Math.max(1, currEdgeIdx + 2), Math.max(1, edges.length - 2));
+                const end = Math.min(edges.length, start + Math.max(4, Math.min(10, Math.floor((edges.length - start) * 0.6))));
+
+                if (pts.length >= 4) {
+                  const pBase = Math.max(simCursorRef.current.segIdx + 2, Math.floor((start / edges.length) * pts.length));
+                  const pEnd = Math.min(pts.length, Math.max(pBase + 2, Math.floor((end / edges.length) * pts.length)));
+                  if (pBase < pEnd) {
+                    setJamHighlightLines((prev) => [...prev, pts.slice(pBase, pEnd)]);
+                  }
+                }
+                setJamFeedback("Injecting...");
                 try {
                   await controlTrafficSim(props.baseUrl, {
                     action: "inject_route",
                     edges: edges.slice(start, end),
-                    speed_kmh: 5.0,
+                    speed_kmh: 4.5,
                     label: "Live Jam Ahead",
                   });
+                  lastRerouteTsRef.current = 0;
+                  setLastRerouteTs(0);
+                  setDismissedSwitchId(null);
                   await refreshLiveTraffic();
-                  setLastRerouteTs(0); // Allow immediate reroute suggestion for the newly injected jam
+                  await runNavStepRef.current?.();
+                  setJamFeedback("Jam ahead!");
+                  setTimeout(() => setJamFeedback(null), 2500);
                 } catch {
-                  // Ignore errors
+                  setJamFeedback("Jam failed");
+                  setTimeout(() => setJamFeedback(null), 2500);
                 }
               }}
             >
               <GlassSurface theme={theme} style={styles.recenterPill}>
                 <Ionicons name="warning-outline" size={16} color={theme.red} />
-                <Text style={[styles.recenterTxt, { color: theme.red }]}>Jam ahead</Text>
+                <Text style={[styles.recenterTxt, { color: theme.red }]}>
+                  {jamFeedback ?? "Jam ahead"}
+                </Text>
               </GlassSurface>
             </Pressable>
           </View>
