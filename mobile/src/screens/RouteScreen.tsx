@@ -291,13 +291,15 @@ export default function RouteScreen(props: Props) {
   // The GPS callback is created once per trip: it reads simDriving through a ref, or turning on the
   // simulated drive mid-trip would not stop real GPS fixes from moving the car back.
   const simDrivingRef = useRef(simDriving);
+  const followUserRef = useRef(followUser);
   useEffect(() => {
     livePosRef.current = livePos;
     activeNavRouteRef.current = activeNavRoute;
     navStepRef.current = navStep;
     liveTrafficRef.current = liveTraffic;
     simDrivingRef.current = simDriving;
-  }, [livePos, activeNavRoute, navStep, liveTraffic, simDriving]);
+    followUserRef.current = followUser;
+  }, [livePos, activeNavRoute, navStep, liveTraffic, simDriving, followUser]);
   const lastReroutePosition = useRef<{ latitude: number; longitude: number } | null>(null);
 
   useEffect(() => {
@@ -722,20 +724,28 @@ export default function RouteScreen(props: Props) {
     };
   }, [activeGo]);
 
-  // Simulated drive along the active route, at the speed the road itself allows.
-  // The server sends a per-segment profile for the route (Router.route_profile: the road class's
-  // speed cap, the hour's congestion, junction delay, rain, flood and live-traffic penalties), so a
-  // highway reads as a highway and a minor road as a minor road. Movement is integrated from real
-  // elapsed time with rate-limited acceleration and braking, so the marker neither steps nor stalls.
+  // Smooth 60fps simulated drive along activeNavRoute via requestAnimationFrame,
+  // following the server's per-segment road speed profile (Router.route_profile) with
+  // rate-limited acceleration/braking and frame-rate-independent heading smoothing.
   const simGeomRef = useRef<{ pts: [number, number][]; segKm: number[]; cumKm: number[] } | null>(null);
-  const simLastTickRef = useRef(0);
   useEffect(() => {
     if (!activeGo || !simDriving) return;
-    const tickMs = 80;
-    const id = setInterval(() => {
+    let rafId = 0;
+    let lastFrameTs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    let lastHudSpeedTs = 0;
+    let lastReportedSpeedKmh = -1;
+    let lastReactLivePosTs = 0;
+
+    const stepFrame = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0.001, (now - lastFrameTs) / 1000));
+      lastFrameTs = now;
+
       const route = activeNavRouteRef.current;
       const pts = route?.latlon as [number, number][] | undefined;
-      if (!pts || pts.length < 2) return;
+      if (!pts || pts.length < 2) {
+        rafId = requestAnimationFrame(stepFrame);
+        return;
+      }
 
       if (!simGeomRef.current || simGeomRef.current.pts !== pts) {
         const segKm = pts
@@ -752,11 +762,6 @@ export default function RouteScreen(props: Props) {
         setSimSpeedKmh(0);
         return;
       }
-
-      const nowMs = Date.now();
-      const lastMs = simLastTickRef.current || nowMs - tickMs;
-      const dt = Math.min(0.5, Math.max(0.02, (nowMs - lastMs) / 1000));
-      simLastTickRef.current = nowMs;
 
       // Speed for the distance already covered on this route, from the server's road profile.
       const alongKm = geom.cumKm[Math.min(cur.segIdx, geom.cumKm.length - 1)] + cur.segProgressKm;
@@ -800,7 +805,10 @@ export default function RouteScreen(props: Props) {
       }
       if (cur.segIdx >= pts.length - 1) {
         const endPt = pts[pts.length - 1];
-        setLivePos({ latitude: endPt[0], longitude: endPt[1], heading: cur.heading, speedMps: 0 });
+        const finalPos = { latitude: endPt[0], longitude: endPt[1], heading: cur.heading, speedMps: 0 };
+        livePosRef.current = finalPos;
+        mapRef.current?.updateLivePosition?.(finalPos);
+        setLivePos(finalPos);
         setSimDriving(false);
         setSimSpeedKmh(0);
         return;
@@ -813,13 +821,38 @@ export default function RouteScreen(props: Props) {
       const lat = nA[0] + (nB[0] - nA[0]) * frac;
       const lon = nA[1] + (nB[1] - nA[1]) * frac;
       const rawHeading = bearingDeg(nA[0], nA[1], nB[0], nB[1]);
-      cur.heading = lerpAngle(cur.heading, rawHeading, 0.22);
-      setSimSpeedKmh(Math.round(cur.speedMps * 3.6));
-      setLivePos({ latitude: lat, longitude: lon, heading: cur.heading, speedMps: cur.speedMps });
-    }, tickMs);
+      const headingAlpha = 1 - Math.exp(-8 * dt);
+      cur.heading = lerpAngle(cur.heading, rawHeading, headingAlpha);
 
-    return () => clearInterval(id);
-  }, [activeGo, simDriving]);
+      const nextPos = { latitude: lat, longitude: lon, heading: cur.heading, speedMps: cur.speedMps };
+      livePosRef.current = nextPos;
+      // Imperatively update the map puck at 60fps without re-rendering RouteScreen
+      mapRef.current?.updateLivePosition?.({ latitude: lat, longitude: lon, heading: cur.heading });
+
+      const wallNow = Date.now();
+      if (followUserRef.current && wallNow - lastCameraUpdateRef.current >= 460) {
+        lastCameraUpdateRef.current = wallNow;
+        focusCameraOnPoint(lat, lon, cur.heading, 440);
+      }
+
+      const nextKmh = Math.round(cur.speedMps * 3.6);
+      if (nextKmh !== lastReportedSpeedKmh && now - lastHudSpeedTs >= 250) {
+        lastHudSpeedTs = now;
+        lastReportedSpeedKmh = nextKmh;
+        setSimSpeedKmh(nextKmh);
+      }
+
+      if (now - lastReactLivePosTs >= 1000) {
+        lastReactLivePosTs = now;
+        setLivePos(nextPos);
+      }
+
+      rafId = requestAnimationFrame(stepFrame);
+    };
+
+    rafId = requestAnimationFrame(stepFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [activeGo, focusCameraOnPoint, simDriving]);
 
   // Step-by-step rolling-horizon dynamic rerouter (polls /api/navigation/step every 4s in GO mode)
   useEffect(() => {
@@ -872,9 +905,9 @@ export default function RouteScreen(props: Props) {
     props.destPlace.lon, lastRerouteTs, simDriving,
   ]);
 
-  // Smoothly follow livePos while followUser is enabled (throttled to 350ms so camera glides instead of jittering)
+  // Smoothly follow livePos while followUser is enabled (for real GPS fixes; simDriving updates camera in rAF)
   useEffect(() => {
-    if (!activeGo || !followUser || !livePos) return;
+    if (!activeGo || !followUser || !livePos || simDrivingRef.current) return;
     const now = Date.now();
     if (now - lastCameraUpdateRef.current < 350) return;
     lastCameraUpdateRef.current = now;
@@ -1445,6 +1478,7 @@ export default function RouteScreen(props: Props) {
             color: theme.accent,
             label: "",
             title: "Your live position",
+            heading: livePos.heading,
           },
         ]
       : []),
@@ -1457,6 +1491,7 @@ export default function RouteScreen(props: Props) {
         style={StyleSheet.absoluteFill}
         initialRegion={BENGALURU_REGION}
         isDark={theme.isDark}
+        reduceMotion={reduceMotion}
         circles={mapCircles}
         lines={mapLines}
         markers={mapMarkers}

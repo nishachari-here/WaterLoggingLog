@@ -24,6 +24,9 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
   const circlesRef = useRef<LayerGroup | null>(null);
   const linesRef = useRef<LayerGroup | null>(null);
   const markersRef = useRef<LayerGroup | null>(null);
+  const liveMarkerRef = useRef<L.Marker | null>(null);
+  const liveHeadingElRef = useRef<HTMLDivElement | null>(null);
+  const liveColorRef = useRef<string | null>(null);
   const bubblesRef = useRef<LayerGroup | null>(null);
   const callbacksRef = useRef(props);
   const initialRegionRef = useRef(props.initialRegion);
@@ -54,11 +57,36 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
       );
     },
     animateCamera: (camera, options) => {
-      mapRef.current?.setView(
-        [camera.center.latitude, camera.center.longitude],
-        camera.zoom ?? 16,
-        { animate: true, duration: (options?.duration ?? 600) / 1000 },
-      );
+      const map = mapRef.current;
+      if (!map) return;
+      const targetZoom = camera.zoom ?? map.getZoom();
+      if (options?.duration === 0) {
+        map.setView([camera.center.latitude, camera.center.longitude], targetZoom, {
+          animate: false,
+        });
+        return;
+      }
+      const durationSec = (options?.duration ?? 500) / 1000;
+      if (Math.abs(map.getZoom() - targetZoom) > 0.15) {
+        map.setView([camera.center.latitude, camera.center.longitude], targetZoom, {
+          animate: true,
+          duration: durationSec,
+        });
+      } else {
+        map.panTo([camera.center.latitude, camera.center.longitude], {
+          animate: true,
+          duration: durationSec,
+          easeLinearity: 0.5,
+          noMoveStart: true,
+        });
+      }
+    },
+    updateLivePosition: (position) => {
+      if (!position || !liveMarkerRef.current) return;
+      liveMarkerRef.current.setLatLng([position.latitude, position.longitude]);
+      if (liveHeadingElRef.current && position.heading !== undefined) {
+        liveHeadingElRef.current.style.transform = `rotate(${position.heading}deg)`;
+      }
     },
   }));
 
@@ -103,6 +131,10 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
 
     return () => {
       resizeObserver.disconnect();
+      liveMarkerRef.current?.remove();
+      liveMarkerRef.current = null;
+      liveHeadingElRef.current = null;
+      liveColorRef.current = null;
       map.remove();
       mapRef.current = null;
     };
@@ -148,16 +180,54 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
   }, [props.lines]);
 
   useEffect(() => {
+    containerRef.current?.classList.toggle("reduce-motion", Boolean(props.reduceMotion));
+  }, [props.reduceMotion]);
+
+  useEffect(() => {
     const layer = markersRef.current;
-    if (!layer) return;
+    const map = mapRef.current;
+    if (!layer || !map) return;
+
+    const nonLiveMarkers = props.markers.filter((m) => m.kind !== "live");
     layer.clearLayers();
-    props.markers.forEach((marker) => {
+    nonLiveMarkers.forEach((marker) => {
       L.marker(toLatLng(marker.coordinate), {
         icon: markerIcon(marker),
         title: marker.title,
         keyboard: false,
       }).addTo(layer);
     });
+
+    const liveMarker = props.markers.find((m) => m.kind === "live");
+    if (!liveMarker) {
+      if (liveMarkerRef.current) {
+        liveMarkerRef.current.remove();
+        liveMarkerRef.current = null;
+        liveHeadingElRef.current = null;
+        liveColorRef.current = null;
+      }
+      return;
+    }
+
+    if (liveMarkerRef.current && liveColorRef.current === liveMarker.color) {
+      liveMarkerRef.current.setLatLng(toLatLng(liveMarker.coordinate));
+      if (liveHeadingElRef.current && liveMarker.heading !== undefined) {
+        liveHeadingElRef.current.style.transform = `rotate(${liveMarker.heading}deg)`;
+      }
+      return;
+    }
+
+    liveMarkerRef.current?.remove();
+    const { icon, headingEl } = liveMarkerIcon(liveMarker);
+    liveHeadingElRef.current = headingEl;
+    liveColorRef.current = liveMarker.color;
+    liveMarkerRef.current = L.marker(toLatLng(liveMarker.coordinate), {
+      icon,
+      title: liveMarker.title,
+      keyboard: false,
+      interactive: false,
+      zIndexOffset: 1000,
+    }).addTo(map);
   }, [props.markers]);
 
   useEffect(() => {
@@ -225,6 +295,38 @@ function getRegion(map: LeafletMap): MapRegion {
 
 function zoomForDelta(latitudeDelta: number): number {
   return Math.max(4, Math.min(18, Math.log2(360 / Math.max(latitudeDelta, 0.0001))));
+}
+
+function liveMarkerIcon(marker: MapCanvasProps["markers"][number]): {
+  icon: L.DivIcon;
+  headingEl: HTMLDivElement;
+} {
+  const root = document.createElement("div");
+  root.className = "live-map-pin";
+
+  const halo = document.createElement("div");
+  halo.className = "live-map-halo";
+  root.appendChild(halo);
+
+  const headingEl = document.createElement("div");
+  headingEl.className = "live-map-heading";
+  headingEl.style.transform = `rotate(${marker.heading ?? 0}deg)`;
+  root.appendChild(headingEl);
+
+  const core = document.createElement("span");
+  core.className = "live-map-core";
+  core.style.backgroundColor = marker.color;
+  root.appendChild(core);
+
+  return {
+    icon: L.divIcon({
+      className: "map-pin-icon live-map-pin-wrapper",
+      html: root,
+      iconSize: [52, 52],
+      iconAnchor: [26, 26],
+    }),
+    headingEl,
+  };
 }
 
 function markerIcon(marker: MapCanvasProps["markers"][number]): L.DivIcon {

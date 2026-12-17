@@ -23,6 +23,7 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
   ref,
 ) {
   const mapRef = useRef<MapView>(null);
+  const liveMarkerRef = useRef<React.ComponentRef<typeof Marker>>(null);
 
   useImperativeHandle(ref, () => ({
     animateToRegion: (region, duration) => mapRef.current?.animateToRegion(region, duration),
@@ -30,6 +31,16 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
       mapRef.current?.fitToCoordinates(coordinates, options),
     setCamera: (camera) => mapRef.current?.setCamera(camera),
     animateCamera: (camera, options) => mapRef.current?.animateCamera(camera, options),
+    updateLivePosition: (position) => {
+      if (!position) return;
+      liveMarkerRef.current?.setNativeProps({
+        coordinate: {
+          latitude: position.latitude,
+          longitude: position.longitude,
+        },
+        ...(position.heading !== undefined ? { rotation: position.heading } : {}),
+      });
+    },
   }));
 
   return (
@@ -75,9 +86,12 @@ const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function MapCanvas
       {props.markers.map((marker) => (
         <Marker
           key={marker.id}
+          ref={marker.kind === "live" ? liveMarkerRef : undefined}
           coordinate={marker.coordinate}
           title={marker.title}
           description={marker.description}
+          flat={marker.kind === "live"}
+          rotation={marker.kind === "live" ? marker.heading : undefined}
           anchor={{
             x: 0.5,
             y: marker.kind === "live" || marker.endpointRole === "start" ? 0.5 : 1,

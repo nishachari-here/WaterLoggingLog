@@ -81,22 +81,75 @@ body {
   background: #fff;
 }
 
-.live-map-pin {
-  display: flex;
-  width: 44px;
-  height: 44px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  background: rgb(0 122 255 / 28%);
+.live-map-pin-wrapper {
+  pointer-events: none;
+  will-change: transform;
 }
 
-.live-map-pin span {
+.live-map-pin {
+  position: relative;
+  display: flex;
+  width: 52px;
+  height: 52px;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+}
+
+.live-map-halo {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: rgb(0 122 255 / 22%);
+  animation: apple-live-pulse 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.live-map-heading {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(
+    from -28deg at 50% 50%,
+    rgb(0 122 255 / 38%) 0deg,
+    rgb(0 122 255 / 12%) 28deg,
+    rgb(0 122 255 / 38%) 56deg,
+    transparent 56deg
+  );
+  -webkit-mask-image: radial-gradient(circle, transparent 10px, #000 11px, transparent 26px);
+  mask-image: radial-gradient(circle, transparent 10px, #000 11px, transparent 26px);
+  will-change: transform;
+}
+
+.live-map-core {
+  position: relative;
   width: 20px;
   height: 20px;
-  border: 3.5px solid #fff;
+  border: 3px solid #fff;
   border-radius: 50%;
-  box-shadow: 0 2px 6px rgb(0 0 0 / 35%);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 32%);
+}
+
+@keyframes apple-live-pulse {
+  0%,
+  100% {
+    transform: scale(0.88);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.45;
+  }
+}
+
+.reduce-motion .live-map-halo {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-map-halo {
+    animation: none;
+  }
 }
 
 .route-map-bubble {
