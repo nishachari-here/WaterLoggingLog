@@ -483,22 +483,28 @@ class Router:
             live_times=live_times,
         )
 
-        # Snap current GPS position to the active route's edges
+        # Snap current GPS position to the active route's edges (exact point-to-segment distance
+        # even on straight 2-node OSMnx edges that omit a "geometry" attribute).
         px, py = _to_utm(pos[1], pos[0])
+        pt_utm = Point(px, py)
         best_idx = 0
         best_dist_m = float("inf")
+        best_frac = 0.0
         for idx, e in enumerate(valid_edges):
             u, v, k = e
             d = self.g[u][v][k]
             if "geometry" in d:
                 line = shp_transform(_to_utm, d["geometry"])
-                dist = float(Point(px, py).distance(line))
             else:
                 ux, uy = _to_utm(self.g.nodes[u]["x"], self.g.nodes[u]["y"])
-                dist = float(np.hypot(px - ux, py - uy))
-            if dist < best_dist_m:
+                vx, vy = _to_utm(self.g.nodes[v]["x"], self.g.nodes[v]["y"])
+                line = LineString([(ux, uy), (vx, vy)])
+            dist = float(pt_utm.distance(line))
+            # Prefer later edge on exact tie (e.g. sitting at a shared junction node u == v_prev)
+            if dist < best_dist_m - 1e-3 or (abs(dist - best_dist_m) <= 1e-3 and idx > best_idx):
                 best_dist_m = dist
                 best_idx = idx
+                best_frac = float(np.clip(line.project(pt_utm) / max(line.length, 1e-6), 0.0, 1.0))
 
         off_route = (not valid_edges) or (best_dist_m > 65.0)
         if off_route:
@@ -544,14 +550,29 @@ class Router:
             }
 
         rem_edges = valid_edges[best_idx:]
-        rem_km = sum(self.g.edges[e]["length"] for e in rem_edges) / 1000.0
-        _, rem_min, _, _ = travel_time.typical_minutes(
+        first_e = rem_edges[0]
+        first_d = self.g.edges[first_e]
+        first_len_km = float(first_d.get("length", 0.0)) / 1000.0
+        # Subtract the already-driven fraction `best_frac` of the current edge so arrival at the
+        # end of the final edge yields 0.0 km and 0.0 min instead of the full last edge length.
+        rem_km = max(0.0, sum(self.g.edges[e]["length"] for e in rem_edges) / 1000.0 - best_frac * first_len_km)
+        _, raw_rem_min, _, _ = travel_time.typical_minutes(
             self.g, rem_edges, h, rain_mm_h=rain_mm_h, slow=slow, heavy=blocked, live_times=live_times
         )
+        first_live_min = travel_time.edge_seconds(
+            first_d, h, rain_mm_h=rain_mm_h, is_slow=(first_e in slow), is_heavy=(first_e in blocked),
+            live_s=(live_times.get(first_e) if live_times else None),
+        ) / 60.0
+        rem_min = max(0.0, raw_rem_min - best_frac * first_live_min)
         # Estimate extra live jam delay ahead on the active route
-        _, prior_min, _, _ = travel_time.typical_minutes(
+        _, raw_prior_min, _, _ = travel_time.typical_minutes(
             self.g, rem_edges, h, rain_mm_h=rain_mm_h, slow=slow, heavy=blocked, live_times=None
         )
+        first_prior_min = travel_time.edge_seconds(
+            first_d, h, rain_mm_h=rain_mm_h, is_slow=(first_e in slow), is_heavy=(first_e in blocked),
+            live_s=None,
+        ) / 60.0
+        prior_min = max(0.0, raw_prior_min - best_frac * first_prior_min)
         jam_ahead_min = max(0.0, rem_min - prior_min)
         flood_ahead = any(e in blocked for e in rem_edges[1:])
 

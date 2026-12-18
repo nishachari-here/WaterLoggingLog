@@ -209,6 +209,46 @@ function remainingRouteKm(
 }
 
 /**
+ * Project `pos` onto polyline segments (rather than vertices alone) to get an exact
+ * (segIdx, segProgressKm) cursor without snapping forward onto distant vertices or loops.
+ */
+function snapCursorToPolyline(
+  latlon: [number, number][],
+  pos: { latitude: number; longitude: number } | null,
+  maxSearchSegs?: number,
+): { segIdx: number; segProgressKm: number } {
+  if (!pos || latlon.length < 2) return { segIdx: 0, segProgressKm: 0 };
+  const limit = maxSearchSegs
+    ? Math.min(latlon.length - 1, maxSearchSegs)
+    : latlon.length - 1;
+  const cosLat = Math.max(0.2, Math.cos((pos.latitude * Math.PI) / 180));
+  let bestSeg = 0;
+  let bestProgKm = 0;
+  let bestDistSq = Infinity;
+  for (let i = 0; i < limit; i++) {
+    const [lat1, lon1] = latlon[i];
+    const [lat2, lon2] = latlon[i + 1];
+    const ax = (lon1 - pos.longitude) * cosLat;
+    const ay = lat1 - pos.latitude;
+    const bx = (lon2 - pos.longitude) * cosLat;
+    const by = lat2 - pos.latitude;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq > 1e-12 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq)) : 0;
+    const px = ax + t * dx;
+    const py = ay + t * dy;
+    const distSq = px * px + py * py;
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestSeg = i;
+      bestProgKm = t * haversineKm(lat1, lon1, lat2, lon2);
+    }
+  }
+  return { segIdx: bestSeg, segProgressKm: bestProgKm };
+}
+
+/**
  * Slice a route polyline so only the portion AHEAD of `pos` is rendered (no trail left behind).
  * When `hintSegIdx` is provided (e.g. from the simulator cursor), starts directly from that segment.
  */
@@ -324,6 +364,7 @@ export default function RouteScreen(props: Props) {
   } | null>(null);
   const [jamFeedback, setJamFeedback] = useState<string | null>(null);
   const navSessionIdRef = useRef("");  // set in beginNavigation, one id per trip
+  const routeVersionRef = useRef(0);   // incremented on every route swap to drop stale in-flight navStep responses
   const lastCameraUpdateRef = useRef(0);
   const lastRerouteTsRef = useRef(0);
   const runNavStepRef = useRef<(() => Promise<void>) | null>(null);
@@ -690,24 +731,16 @@ export default function RouteScreen(props: Props) {
   const handleSwitchToAlternative = useCallback((alt: DynamicAlternative) => {
     const prevRoute = activeNavRouteRef.current;
     const pos = livePosRef.current;
-    let bestIdx = 0;
-    if (pos && alt.latlon.length > 1) {
-      let bestD = Infinity;
-      for (let i = 0; i < alt.latlon.length; i++) {
-        const d = haversineKm(pos.latitude, pos.longitude, alt.latlon[i][0], alt.latlon[i][1]);
-        if (d < bestD) {
-          bestD = d;
-          bestIdx = i;
-        }
-      }
-    }
+    // Alternative always starts at the current edge; project onto its leading segments so loops never snap ahead.
+    const snapped = snapCursorToPolyline(alt.latlon, pos, 25);
     simCursorRef.current = {
-      segIdx: Math.min(bestIdx, Math.max(0, alt.latlon.length - 2)),
-      segProgressKm: 0,
+      segIdx: snapped.segIdx,
+      segProgressKm: snapped.segProgressKm,
       speedMps: simCursorRef.current.speedMps,
       heading: simCursorRef.current.heading,
     };
     const nextRoute = { latlon: alt.latlon, edges: alt.edges };
+    routeVersionRef.current += 1;
     activeNavRouteRef.current = nextRoute;
     setActiveNavRoute(nextRoute);
     const nowSec = Date.now() / 1000;
@@ -715,7 +748,18 @@ export default function RouteScreen(props: Props) {
     setLastRerouteTs(nowSec);
     setDismissedSwitchId(null);
     setSwitchCountdown(null);
-    setNavStep((prev) => (prev ? { ...prev, recommended_switch: null, alternatives: [] } : prev));
+    setNavStep((prev) =>
+      prev
+        ? {
+            ...prev,
+            recommended_switch: null,
+            alternatives: [],
+            speed_profile: undefined,
+            remaining_km: alt.remaining_km,
+            remaining_min: alt.remaining_min,
+          }
+        : prev
+    );
     // "Jam ahead" slowed the simulated drive so the switch could be seen; back to full speed now.
     if (jamPrevSpeedupRef.current !== null) {
       setSimSpeedup(jamPrevSpeedupRef.current);
@@ -735,23 +779,14 @@ export default function RouteScreen(props: Props) {
     if (!undoBanner) return;
     const prev = undoBanner.prevRoute;
     const pos = livePosRef.current;
-    let bestIdx = 0;
-    if (pos && prev.latlon.length > 1) {
-      let bestD = Infinity;
-      for (let i = 0; i < prev.latlon.length; i++) {
-        const d = haversineKm(pos.latitude, pos.longitude, prev.latlon[i][0], prev.latlon[i][1]);
-        if (d < bestD) {
-          bestD = d;
-          bestIdx = i;
-        }
-      }
-    }
+    const snapped = snapCursorToPolyline(prev.latlon, pos);
     simCursorRef.current = {
-      segIdx: Math.min(bestIdx, Math.max(0, prev.latlon.length - 2)),
-      segProgressKm: 0,
+      segIdx: snapped.segIdx,
+      segProgressKm: snapped.segProgressKm,
       speedMps: simCursorRef.current.speedMps,
       heading: simCursorRef.current.heading,
     };
+    routeVersionRef.current += 1;
     activeNavRouteRef.current = prev;
     setActiveNavRoute(prev);
     const nowSec = Date.now() / 1000;
@@ -941,6 +976,9 @@ export default function RouteScreen(props: Props) {
         livePosRef.current = finalPos;
         mapRef.current?.updateLivePosition?.(finalPos);
         setLivePos(finalPos);
+        setNavStep((prev) =>
+          prev ? { ...prev, remaining_km: 0, remaining_min: 0, alternatives: [], recommended_switch: null } : prev
+        );
         setSimDriving(false);
         setSimSpeedKmh(0);
         return;
@@ -994,6 +1032,7 @@ export default function RouteScreen(props: Props) {
     const runStep = async () => {
       const pos = livePosRef.current;
       const navRoute = activeNavRouteRef.current;
+      const reqRouteVersion = routeVersionRef.current;
       const destLat = props.destPlace.lat ?? navRoute?.latlon[navRoute.latlon.length - 1]?.[0];
       const destLon = props.destPlace.lon ?? navRoute?.latlon[navRoute.latlon.length - 1]?.[1];
       if (!pos || !navRoute || destLat === undefined || destLon === undefined) return;
@@ -1015,9 +1054,19 @@ export default function RouteScreen(props: Props) {
           last_reroute_ts: lastRerouteTsRef.current,
           source: simDriving ? "sim" : "real",
         });
-        if (cancelled) return;
+        // Drop stale response if the user switched routes while this request was in flight
+        if (cancelled || reqRouteVersion !== routeVersionRef.current) return;
         setNavStep(res);
         if (res.status === "rerouted_off_route" && res.active_route) {
+          // Re-anchor the simulator cursor to the start of the new remaining polyline so it never teleports!
+          const snapped = snapCursorToPolyline(res.active_route.latlon, livePosRef.current, 15);
+          simCursorRef.current = {
+            segIdx: snapped.segIdx,
+            segProgressKm: snapped.segProgressKm,
+            speedMps: simCursorRef.current.speedMps,
+            heading: simCursorRef.current.heading,
+          };
+          routeVersionRef.current += 1;
           activeNavRouteRef.current = res.active_route;
           setActiveNavRoute(res.active_route);
           const nowSec = Date.now() / 1000;
@@ -1177,6 +1226,7 @@ export default function RouteScreen(props: Props) {
         ? bearingDeg(route.latlon[0][0], route.latlon[0][1], route.latlon[1][0], route.latlon[1][1])
         : 0;
     simCursorRef.current = { segIdx: 0, segProgressKm: 0, speedMps: 10.5, heading: initHeading };
+    routeVersionRef.current += 1;
     setActiveNavRoute({ latlon: route.latlon, edges: route.edges ?? [] });
     setNavStep(null);
     setDismissedSwitchId(null);
@@ -2115,23 +2165,49 @@ export default function RouteScreen(props: Props) {
           <GlassSurface theme={theme} style={styles.goBar}>
             {(() => {
               const activeLatlon = activeNavRoute?.latlon ?? activeCard.latlon;
-              const remKmFallback = livePos ? remainingRouteKm(activeLatlon, livePos) : null;
+              // Compute exact geometric remaining distance along the active polyline from livePos
+              // (updates smoothly every 200ms and hits 0.0 km cleanly on arrival, avoiding 4s poll lag).
+              let polyRemKm: number | null = null;
+              if (livePos && activeLatlon.length >= 2) {
+                const last = activeLatlon[activeLatlon.length - 1];
+                const distToEnd = haversineKm(livePos.latitude, livePos.longitude, last[0], last[1]);
+                if (distToEnd < 0.05) {
+                  polyRemKm = 0;
+                } else {
+                  const trimmed = trimPolylineFromPos(
+                    activeLatlon,
+                    livePos,
+                    simDriving ? simCursorRef.current.segIdx : undefined,
+                  );
+                  let sum = 0;
+                  for (let i = 0; i < trimmed.length - 1; i++) {
+                    sum += haversineKm(trimmed[i][0], trimmed[i][1], trimmed[i + 1][0], trimmed[i + 1][1]);
+                  }
+                  polyRemKm = sum;
+                }
+              }
               const remKm =
-                navStep?.remaining_km !== undefined
+                polyRemKm !== null
+                  ? polyRemKm
+                  : navStep?.remaining_km !== undefined
                   ? navStep.remaining_km
-                  : remKmFallback !== null
-                  ? remKmFallback
                   : activeCard.km;
-              const liveMin =
-                navStep?.remaining_min !== undefined
-                  ? remKm < 0.08
-                    ? 0
-                    : Math.max(1, Math.round(navStep.remaining_min))
-                  : remKmFallback !== null && activeCard.km > 0
-                  ? remKmFallback < 0.08
-                    ? 0
-                    : Math.max(1, Math.round(activeCard.min * Math.min(1, remKmFallback / activeCard.km)))
-                  : activeCard.min;
+              const arrived = remKm < 0.08;
+              let liveMin: number;
+              if (arrived) {
+                liveMin = 0;
+              } else if (navStep?.remaining_min !== undefined) {
+                // Scale the server's live ETA smoothly by live geometric progress between 4s polls
+                const scale =
+                  polyRemKm !== null && navStep.remaining_km && navStep.remaining_km > 0.1
+                    ? Math.min(1.15, polyRemKm / navStep.remaining_km)
+                    : 1;
+                liveMin = Math.max(1, Math.round(navStep.remaining_min * scale));
+              } else if (activeCard.km > 0) {
+                liveMin = Math.max(1, Math.round(activeCard.min * Math.min(1, remKm / activeCard.km)));
+              } else {
+                liveMin = activeCard.min;
+              }
               const altCount = navStep?.alternatives?.length ?? 0;
               return (
                 <View style={{ flex: 1 }}>
@@ -2140,7 +2216,7 @@ export default function RouteScreen(props: Props) {
                     {liveMin === 0 ? "Arrived" : `${liveMin} min`}
                   </Text>
                   <Text numberOfLines={1} style={[styles.goMeta, { color: theme.muted }]}>
-                    {`${remKm.toFixed(1)} km left`}
+                    {arrived ? "0.0 km left" : `${remKm.toFixed(1)} km left`}
                     {activeCard.fuelInr ? ` · ~₹${activeCard.fuelInr} fuel` : ""}
                     {altCount > 0 ? ` · ${altCount} live alt${altCount > 1 ? "s" : ""}` : ""}
                   </Text>
